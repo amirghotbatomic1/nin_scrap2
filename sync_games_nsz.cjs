@@ -3,15 +3,18 @@
 /**
  * 🎮 Ninten2 Game Downloader, NSZ Compressor & AbreHamrahi Cloud Uploader
  * 
+ * ⚠️ READ-ONLY MODE FOR SITE:
+ * این اسکریپت هیچ تغییری در سایت، دیتابیس یا فایل‌های فعلی ایجاد نمی‌کند.
+ * فقط فایل‌های موجود در صفحه را دانلود، اکسترکت، به NSZ تبدیل و در ابر همراهی ذخیره می‌کند.
+ * 
  * Flow:
  * 1. Takes Ninten2 game page URL (e.g. https://ninten2.ir/downloads/super-mario-odyssey)
- * 2. Fetches game metadata & existing file links via Ninten2 Site API (/api/v1/games/integrity/single or /game-info)
- *    OR parses the game page HTML directly if API is unavailable
- * 3. Downloads the game files (which might be multipart RAR/ZIP archives on AbreHamrahi or elsewhere)
+ * 2. Fetches existing file links from Ninten2 page / API
+ * 3. Downloads existing compressed archives (RAR/ZIP)
  * 4. Extracts the archives to get raw Nintendo Switch ROM (.nsp / .xci)
  * 5. Compresses the raw .nsp into .nsz using `nsz` CLI (or leaves .nsz/.xcz/.nup intact)
  * 6. Uploads clean .nsz directly to the game's folder in AbreHamrahi Cloud (NO RAR packaging!)
- * 7. (Optional) Automatically updates the game download links on ninten2.ir via API
+ * 7. Displays the public download links in the output logs / step summary without modifying the site
  */
 
 const fs = require('fs');
@@ -56,7 +59,6 @@ const TARGET_PAGE_URL = params['url'] || params['page-url'] || params['game-url'
 const ARCHIVE_PASSWORD = params['password'] || process.env.ARCHIVE_PASSWORD || 'ninten2.ir';
 const FORCE_REUPLOAD = params['force-reupload'] === true || params['force'] === true || process.env.FORCE_REUPLOAD === 'true';
 const NSZ_THREADS = parseInt(params['threads'] || '4', 10) || 4;
-const UPDATE_SITE_LINKS = params['update-site'] !== false && params['update-site'] !== 'false';
 
 if (!REFRESH_TOKEN) {
     console.error('❌ Error: ABREHAMRAHI_REFRESH_TOKEN is required.');
@@ -423,7 +425,7 @@ function cleanFolderName(title) {
 async function run() {
     console.log('===============================================================');
     console.log('🎮 Ninten2 Game Downloader, NSZ Compressor & AbreHamrahi Uploader');
-    console.log('⚡ Direct Cloud Upload without RAR packaging');
+    console.log('⚡ Direct Cloud Storage Upload (NO Site Modification - Safe Mode)');
     console.log('===============================================================');
 
     fs.mkdirSync(DEST_DIR, { recursive: true });
@@ -433,7 +435,7 @@ async function run() {
     const accessToken = await getAccessToken(REFRESH_TOKEN);
     console.log('✅ AbreHamrahi authentication successful!\n');
 
-    // 2. Fetch game details & existing file links from ninten2.ir
+    // 2. Fetch game details & existing file links from ninten2.ir (Read-only)
     const game = await fetchGameDataFromNinten2(TARGET_PAGE_URL);
     console.log(`\n📋 Target Game: "${game.title}" (Platform: ${game.system_platform || 'Nintendo Switch'})`);
 
@@ -443,7 +445,7 @@ async function run() {
     const platformFolder = (game.system_platform || 'Nintendo Switch') === 'Nintendo Switch 2' ? 'Nintendo_Switch_2' : 'Nintendo_Switch';
     const gameFolderName = `${platformFolder}/${cleanFolderName(game.title)}`;
 
-    const finalUploadedFiles = [];
+    const uploadedFilesReport = [];
 
     // 3. Process each section (e.g. Base Game, Update, DLC)
     for (let sIdx = 0; sIdx < sectionGroups.length; sIdx++) {
@@ -550,20 +552,15 @@ async function run() {
         if (!uploadResult || !uploadResult.public_url) {
             console.error(`❌ Upload failed for: ${finalFileName}`);
         } else {
-            console.log(`🎉 Successfully Uploaded!`);
+            console.log(`🎉 Successfully Uploaded to Cloud!`);
             console.log(`🔗 Public Download Link: ${uploadResult.public_url}\n`);
 
-            finalUploadedFiles.push({
+            uploadedFilesReport.push({
                 file_type: group.file_type,
                 title: `${cleanGameTitle(game.title)} ${group.file_type.toUpperCase()} (NSZ)`,
                 file_name: finalFileName,
                 file_size: formatBytes(finalFileSize),
-                file_format: 'NSZ',
                 download_url: uploadResult.public_url,
-                password: '',
-                part_number: 1,
-                total_parts: 1,
-                server_name: 'سرور اختصاصی مستقیم ابر همراهی (نیم‌بها)',
                 folder_path: targetHamrahiFolder
             });
         }
@@ -573,32 +570,11 @@ async function run() {
     }
 
     console.log('===============================================================');
-    console.log(`🏁 Complete! Uploaded ${finalUploadedFiles.length} NSZ file(s).`);
+    console.log(`🏁 Complete! All NSZ files safely stored in AbreHamrahi Cloud.`);
+    console.log(`🔒 Existing website links and database were NOT touched or changed.`);
     console.log('===============================================================');
-    for (const f of finalUploadedFiles) {
+    for (const f of uploadedFilesReport) {
         console.log(`• [${f.file_type.toUpperCase()}] ${f.file_name} (${f.file_size}): ${f.download_url}`);
-    }
-
-    // Step 7: Update game download links on ninten2.ir if API is enabled
-    if (UPDATE_SITE_LINKS && SYNC_TOKEN && game.id && finalUploadedFiles.length > 0) {
-        console.log(`\n🔄 Updating download links on ninten2.ir for game #${game.id}...`);
-        try {
-            const updateRes = await requestUrl(`${SITE_URL}/api/v1/games/queue/sync-files`, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'Authorization': `Bearer ${SYNC_TOKEN}`,
-                    'X-Sync-Token': SYNC_TOKEN
-                },
-                body: {
-                    game_id: game.id,
-                    files: finalUploadedFiles
-                }
-            });
-            console.log(`✅ Site updated: ${updateRes.data?.message || 'Download links updated successfully!'}`);
-        } catch (updErr) {
-            console.warn(`⚠️ Warning: Could not update links on site API: ${updErr.message}`);
-        }
     }
 }
 

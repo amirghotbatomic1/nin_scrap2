@@ -12,15 +12,10 @@ on:
         required: false
         default: 'ninten2.ir'
         type: string
-      update_site_links:
-        description: '🔄 آیا لینک‌های جدید NSZ در صفحه بازی سایت نینتن۲ جایگزین شوند؟'
-        required: false
-        default: 'true'
-        type: boolean
 
 jobs:
   download-convert-upload:
-    name: ⚡ Download Archives, Compress to NSZ & Upload
+    name: ⚡ Download Archives, Compress to NSZ & Store in Cloud
     runs-on: ubuntu-latest
     timeout-minutes: 180
 
@@ -68,7 +63,7 @@ jobs:
             curl -sL "https://archive.org/download/nspk1901/prod.keys" -o ~/.switch/prod.keys || true
           fi
 
-      - name: 🚀 Run Pipeline (Download -> Extract -> NSZ Compress -> Hamrahi Upload)
+      - name: 🚀 Run Pipeline (Download -> Extract -> NSZ Compress -> Hamrahi Storage)
         env:
           ABREHAMRAHI_REFRESH_TOKEN: ${{ secrets.ABREHAMRAHI_REFRESH_TOKEN }}
           SITE_URL: ${{ vars.SITE_URL || secrets.SITE_URL || 'https://ninten2.ir' }}
@@ -77,12 +72,12 @@ jobs:
           cd scripts/youtube-downloader
           node sync_games_nsz.cjs \
             --url "${{ github.event.inputs.game_page_url }}" \
-            --password "${{ github.event.inputs.archive_password }}" \
-            --update-site "${{ github.event.inputs.update_site_links }}"
+            --password "${{ github.event.inputs.archive_password }}"
 
       - name: 📋 Display Summary
         if: always()
         run: |
-          echo "### 🎮 تبدیل بازی نینتن۲ به NSZ و آپلود به ابر همراهی انجام شد!" >> $GITHUB_STEP_SUMMARY
+          echo "### 🎮 تبدیل بازی نینتن۲ به NSZ و ذخیره در ابر همراهی انجام شد!" >> $GITHUB_STEP_SUMMARY
           echo "- **صفحه بازی:** ${{ github.event.inputs.game_page_url }}" >> $GITHUB_STEP_SUMMARY
-          echo "- **وضعیت:** تمام پارت‌های فشرده دانلود، به فایل خام تبدیل، به فرمت NSZ فشرده‌سازی و بدون RAR مستقیماً در ابر همراهی ذخیره شدند." >> $GITHUB_STEP_SUMMARY
+          echo "- **وضعیت:** فایل‌های فشرده دانلود، اکسترکت، به NSZ تبدیل و مستقیماً (بدون RAR) در پوشه ابری بازی آپلود شدند." >> $GITHUB_STEP_SUMMARY
+          echo "- **توجه:** هیچ تغییری در سایت و دیتابیس اعمال نشد و لینک‌های قبلی سایت دست‌نخورده باقی ماندند." >> $GITHUB_STEP_SUMMARY
