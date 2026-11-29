@@ -1,26 +1,26 @@
 #!/usr/bin/env node
 
 /**
- * Game Sync & NSZ Compressor Pipeline for AbreHamrahi Cloud
+ * 🎮 Ninten2 Game Downloader, NSZ Compressor & AbreHamrahi Cloud Uploader
  * 
  * Flow:
- * 1. Takes game page URL (or API / direct link)
- * 2. Scrapes game metadata & direct mirrors using nswpedia_scraper.cjs
- * 3. Downloads compressed archive(s) (RAR/ZIP/7Z) or raw ROM
- * 4. Extracts the archives to get raw .nsp / .xci
- * 5. Compresses .nsp into .nsz using `nsz` CLI (or leaves .nsz/.xcz/.nup intact)
- * 6. Uploads clean .nsz directly to AbreHamrahi without RAR packaging
- * 7. (Optional) Updates website API if configured
+ * 1. Takes Ninten2 game page URL (e.g. https://ninten2.ir/downloads/super-mario-odyssey)
+ * 2. Fetches game metadata & existing file links via Ninten2 Site API (/api/v1/games/integrity/single or /game-info)
+ *    OR parses the game page HTML directly if API is unavailable
+ * 3. Downloads the game files (which might be multipart RAR/ZIP archives on AbreHamrahi or elsewhere)
+ * 4. Extracts the archives to get raw Nintendo Switch ROM (.nsp / .xci)
+ * 5. Compresses the raw .nsp into .nsz using `nsz` CLI (or leaves .nsz/.xcz/.nup intact)
+ * 6. Uploads clean .nsz directly to the game's folder in AbreHamrahi Cloud (NO RAR packaging!)
+ * 7. (Optional) Automatically updates the game download links on ninten2.ir via API
  */
 
 const fs = require('fs');
 const path = require('path');
-const { execSync } = require('child_process');
+const https = require('https');
+const http = require('http');
+const { execSync, spawnSync } = require('child_process');
 
 const {
-    scrapeGame,
-    downloadFile,
-    resolveDirectDownloadLink,
     cleanGameTitle,
     formatBytes,
     sanitizeFilename
@@ -44,235 +44,331 @@ for (let i = 0; i < args.length; i++) {
     }
 }
 
-let rawSiteUrl = (params['api-url'] || process.env.SITE_URL || process.env.APP_URL || '').trim();
-if (rawSiteUrl && !rawSiteUrl.startsWith('http://') && !rawSiteUrl.startsWith('https://')) {
+let rawSiteUrl = (params['site-url'] || params['api-url'] || process.env.SITE_URL || 'https://ninten2.ir').trim();
+if (!rawSiteUrl.startsWith('http://') && !rawSiteUrl.startsWith('https://')) {
     rawSiteUrl = 'https://' + rawSiteUrl;
 }
-const API_BASE_URL = rawSiteUrl ? rawSiteUrl.replace(/\/$/, '') : null;
+const SITE_URL = rawSiteUrl.replace(/\/+$/, '');
 const SYNC_TOKEN = params['api-token'] || process.env.SYNC_API_TOKEN || '';
 const REFRESH_TOKEN = params['refresh-token'] || process.env.ABREHAMRAHI_REFRESH_TOKEN;
 const DEST_DIR = params['dest-dir'] || path.join(process.cwd(), 'downloads');
-const TARGET_PAGE_URL = params['url'] || params['page-url'] || params['single-url'] || params['target-site-url'] || null;
-const DIRECT_ROM_URL = params['direct-rom-url'] || params['direct-url'] || null;
-const SYSTEM_PLATFORM = params['platform'] || params['system-platform'] || process.env.SYSTEM_PLATFORM || 'Nintendo Switch';
+const TARGET_PAGE_URL = params['url'] || params['page-url'] || params['game-url'] || null;
+const ARCHIVE_PASSWORD = params['password'] || process.env.ARCHIVE_PASSWORD || 'ninten2.ir';
 const FORCE_REUPLOAD = params['force-reupload'] === true || params['force'] === true || process.env.FORCE_REUPLOAD === 'true';
 const NSZ_THREADS = parseInt(params['threads'] || '4', 10) || 4;
+const UPDATE_SITE_LINKS = params['update-site'] !== false && params['update-site'] !== 'false';
 
 if (!REFRESH_TOKEN) {
     console.error('❌ Error: ABREHAMRAHI_REFRESH_TOKEN is required.');
     process.exit(1);
 }
 
-if (!TARGET_PAGE_URL && !DIRECT_ROM_URL) {
-    console.error('❌ Error: Please provide game page URL (--url <url>) or direct download URL (--direct-rom-url <url>).');
+if (!TARGET_PAGE_URL) {
+    console.error('❌ Error: Game page URL on ninten2.ir is required (--url <ninten2-game-page-url>)');
     process.exit(1);
 }
 
 /**
- * Detect file format via Magic Bytes header inspection
+ * Generic HTTP Request helper with retries
  */
-function inspectFileMagicBytes(filePath) {
-    if (!fs.existsSync(filePath)) return { type: 'unknown', description: 'File does not exist' };
-
-    try {
-        const buf = Buffer.alloc(1024);
-        const fd = fs.openSync(filePath, 'r');
-        const bytesRead = fs.readSync(fd, buf, 0, 1024, 0);
-        fs.closeSync(fd);
-
-        if (bytesRead < 16) return { type: 'corrupt', description: 'File too small' };
-
-        // 1. Check NSP / NSZ / NUP (PFS0 Header at 0x00: 'PFS0' -> 0x50 0x46 0x53 0x30)
-        if (buf[0] === 0x50 && buf[1] === 0x46 && buf[2] === 0x53 && buf[3] === 0x30) {
-            return { type: 'NSP', description: 'Nintendo Switch PFS0 Container (NSP/NSZ/NUP)' };
-        }
-
-        // 2. Check XCI (HEAD Magic at 0x100: 'HEAD' -> 0x48 0x45 0x41 0x44)
-        if (bytesRead >= 0x104 && buf[0x100] === 0x48 && buf[0x101] === 0x45 && buf[0x102] === 0x41 && buf[0x103] === 0x44) {
-            return { type: 'XCI', description: 'Nintendo Switch Game Card Image (XCI/XCZ)' };
-        }
-
-        // 3. Check RAR Archive ('Rar!' -> 0x52 0x61 0x72 0x21)
-        if (buf[0] === 0x52 && buf[1] === 0x61 && buf[2] === 0x72 && buf[3] === 0x21) {
-            return { type: 'RAR', description: 'RAR Compressed Archive' };
-        }
-
-        // 4. Check 7Z Archive ('7z¼¯' -> 0x37 0x7A 0xBC 0xAF)
-        if (buf[0] === 0x37 && buf[1] === 0x7A && buf[2] === 0xBC && buf[3] === 0xAF) {
-            return { type: '7Z', description: '7-Zip Compressed Archive' };
-        }
-
-        // 5. Check ZIP Archive ('PK\x03\x04' -> 0x50 0x4B 0x03 0x04)
-        if (buf[0] === 0x50 && buf[1] === 0x4B && buf[2] === 0x03 && buf[3] === 0x04) {
-            return { type: 'ZIP', description: 'ZIP Compressed Archive' };
-        }
-
-        // 6. Check HTML Error Page
-        const headerStr = buf.toString('utf-8', 0, bytesRead).toLowerCase();
-        if (headerStr.includes('<html') || headerStr.includes('<!doctype html') || headerStr.includes('403 forbidden') || headerStr.includes('access denied')) {
-            return { type: 'HTML', description: 'HTML Error Page' };
-        }
-
-        return { type: 'UNKNOWN', description: `Unknown File Format (Header: ${buf.slice(0, 8).toString('hex')})` };
-    } catch (e) {
-        return { type: 'error', description: `Read error: ${e.message}` };
-    }
-}
-
-/**
- * Validate downloaded ROM file
- */
-function validateDownloadedRom(filePath) {
-    if (!fs.existsSync(filePath)) {
-        throw new Error(`File does not exist: ${filePath}`);
-    }
-
-    const stats = fs.statSync(filePath);
-    if (stats.size < 512) {
-        const magic = inspectFileMagicBytes(filePath);
-        if (magic.type === 'HTML') {
-            throw new Error(`File is an HTML error page (${formatBytes(stats.size)}), not a valid ROM. Server returned 403 Forbidden or link expired.`);
-        }
-        throw new Error(`Downloaded file is suspiciously small (${formatBytes(stats.size)}). Expected valid file.`);
-    }
-}
-
-/**
- * High-speed ROM file downloader using Aria2 or fallback downloadFile
- */
-async function downloadRomFile(url, destPath) {
-    let hasAria2 = false;
-    try {
-        execSync('which aria2c', { stdio: 'ignore' });
-        hasAria2 = true;
-    } catch { }
-
-    if (hasAria2) {
-        console.log(`    ⚡ Downloading via Aria2 Accelerator: ${url}`);
-        const destDir = path.dirname(destPath);
-        const destFile = path.basename(destPath);
-        const userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
-        const ariaCmd = `aria2c -x 16 -s 16 -j 1 -k 1M --min-split-size=1M --max-connection-per-server=16 --disk-cache=64M --check-certificate=false --user-agent="${userAgent}" --header="Accept: */*" --retry-wait=3 --file-allocation=none --dir="${destDir}" --out="${destFile}" "${url}"`;
-        execSync(ariaCmd, { stdio: 'inherit' });
-
-        validateDownloadedRom(destPath);
-        const stats = fs.statSync(destPath);
-        return {
-            destPath,
-            totalBytes: stats.size
+function requestUrl(urlStr, options = {}, retries = 3) {
+    return new Promise((resolve, reject) => {
+        const parsedUrl = new URL(urlStr);
+        const protocol = parsedUrl.protocol === 'https:' ? https : http;
+        const reqOptions = {
+            hostname: parsedUrl.hostname,
+            port: parsedUrl.port || (parsedUrl.protocol === 'https:' ? 443 : 80),
+            path: parsedUrl.pathname + parsedUrl.search,
+            method: options.method || 'GET',
+            headers: {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+                'Accept': 'application/json, text/html, */*',
+                ...(options.headers || {})
+            },
+            timeout: options.timeout || 30000,
+            rejectUnauthorized: false
         };
-    } else {
-        console.log(`    📥 Downloading via Stream Pipeline: ${url}`);
-        const dlRes = await downloadFile(url, destPath, {
-            onProgress: (p) => {
-                process.stdout.write(`\r⏳ Downloading: ${p.percent}% [${formatBytes(p.downloaded)} / ${formatBytes(p.total)}] @ ${formatBytes(p.speed)}/s`);
+
+        const req = protocol.request(reqOptions, (res) => {
+            // Handle redirects (301, 302, 307, 308)
+            if ([301, 302, 307, 308].includes(res.statusCode) && res.headers.location) {
+                let redirectUrl = res.headers.location;
+                if (!redirectUrl.startsWith('http')) {
+                    redirectUrl = new URL(redirectUrl, urlStr).toString();
+                }
+                return requestUrl(redirectUrl, options, retries - 1).then(resolve).catch(reject);
             }
-        });
-        console.log('');
-        validateDownloadedRom(destPath);
-        return dlRes;
-    }
-}
 
-/**
- * Extract downloaded archive (RAR, ZIP, 7Z) and return extracted raw ROM file path (.nsp / .xci / .nsz)
- */
-function extractArchiveIfNeeded(filePath, destDir) {
-    let magic = inspectFileMagicBytes(filePath);
-    console.log(`    🔍 File format detection: ${magic.description} (${magic.type})`);
-
-    if (magic.type === 'HTML') {
-        throw new Error('Downloaded file is an HTML error page from storage server.');
-    }
-
-    // If it's already a raw ROM or NSZ
-    if (magic.type === 'NSP' || magic.type === 'XCI' || /\.(nsp|xci|nsz|xcz|nup)$/i.test(filePath)) {
-        console.log(`    ✅ File is already an unpacked ROM/Package: ${path.basename(filePath)}`);
-        return filePath;
-    }
-
-    if (magic.type === 'RAR' || magic.type === '7Z' || magic.type === 'ZIP' || /\.(rar|zip|7z|part1\.rar)$/i.test(filePath)) {
-        console.log(`    📦 Decompressing ${magic.type} archive to retrieve raw Switch ROM...`);
-        const extractSubDir = path.join(destDir, `extract_${Date.now()}`);
-        fs.mkdirSync(extractSubDir, { recursive: true });
-
-        try {
-            if (magic.type === 'RAR' || /\.rar$/i.test(filePath)) {
-                let hasUnrar = false;
-                try { execSync('which unrar || which rar', { stdio: 'ignore' }); hasUnrar = true; } catch { }
-                if (hasUnrar) {
+            let data = '';
+            res.on('data', chunk => data += chunk);
+            res.on('end', () => {
+                if (res.statusCode >= 200 && res.statusCode < 300) {
                     try {
-                        execSync(`unrar x -o+ -y "${filePath}" "${extractSubDir}/"`, { stdio: 'pipe' });
+                        const json = JSON.parse(data);
+                        resolve({ statusCode: res.statusCode, data: json, raw: data });
                     } catch {
-                        execSync(`rar x -o+ -y "${filePath}" "${extractSubDir}/"`, { stdio: 'pipe' });
+                        resolve({ statusCode: res.statusCode, raw: data });
                     }
                 } else {
-                    execSync(`7z x -y -o"${extractSubDir}" "${filePath}"`, { stdio: 'pipe' });
+                    reject(new Error(`HTTP ${res.statusCode}: ${data.substring(0, 300)}`));
                 }
-            } else if (magic.type === '7Z' || /\.7z$/i.test(filePath)) {
-                execSync(`7z x -y -o"${extractSubDir}" "${filePath}"`, { stdio: 'pipe' });
-            } else if (magic.type === 'ZIP' || /\.zip$/i.test(filePath)) {
-                try {
-                    execSync(`unzip -o "${filePath}" -d "${extractSubDir}"`, { stdio: 'pipe' });
-                } catch {
-                    execSync(`7z x -y -o"${extractSubDir}" "${filePath}"`, { stdio: 'pipe' });
-                }
+            });
+        });
+
+        req.on('error', (err) => {
+            if (retries > 0) {
+                setTimeout(() => {
+                    requestUrl(urlStr, options, retries - 1).then(resolve).catch(reject);
+                }, 2000);
+            } else {
+                reject(err);
             }
-        } catch (extErr) {
-            try {
-                execSync(`7z x -y -o"${extractSubDir}" "${filePath}"`, { stdio: 'pipe' });
-            } catch (fallbackErr) {
-                throw new Error(`Failed to extract archive: ${extErr.message}`);
-            }
+        });
+
+        req.on('timeout', () => {
+            req.destroy(new Error('Request timeout'));
+        });
+
+        if (options.body) {
+            req.write(typeof options.body === 'string' ? options.body : JSON.stringify(options.body));
         }
-
-        // Find extracted ROM files (.nsp, .xci, .nsz, .xcz, .nup)
-        const findRomFiles = (dir) => {
-            let results = [];
-            const list = fs.readdirSync(dir);
-            for (const f of list) {
-                const fullPath = path.join(dir, f);
-                const stat = fs.statSync(fullPath);
-                if (stat.isDirectory()) {
-                    results = results.concat(findRomFiles(fullPath));
-                } else if (/\.(nsp|xci|nsz|xcz|nup)$/i.test(f) || stat.size > 20 * 1024 * 1024) {
-                    results.push(fullPath);
-                }
-            }
-            return results;
-        };
-
-        const candidates = findRomFiles(extractSubDir);
-        if (candidates.length === 0) {
-            throw new Error(`Archive extracted successfully but no ROM file was found inside.`);
-        }
-
-        // Prioritize .nsp, .xci, .nsz
-        const romExtCandidates = candidates.filter(f => /\.(nsp|xci|nsz|xcz|nup)$/i.test(f));
-        const pool = romExtCandidates.length > 0 ? romExtCandidates : candidates;
-        pool.sort((a, b) => fs.statSync(b).size - fs.statSync(a).size);
-        const extractedRomPath = pool[0];
-
-        console.log(`    ✅ Extracted ROM: "${path.basename(extractedRomPath)}" (${formatBytes(fs.statSync(extractedRomPath).size)})`);
-
-        // Clean up original downloaded archive file
-        try { fs.unlinkSync(filePath); } catch { }
-
-        return extractedRomPath;
-    }
-
-    return filePath;
+        req.end();
+    });
 }
 
 /**
- * Compress an NSP file to NSZ using the `nsz` python tool
+ * Fetch game details and file list from ninten2.ir API or HTML
  */
-function compressNspToNsz(romPath, destDir) {
+async function fetchGameDataFromNinten2(pageUrl) {
+    console.log(`🌐 Fetching game data from: ${pageUrl}...`);
+
+    let slug = '';
+    try {
+        const parsed = new URL(pageUrl);
+        const segs = parsed.pathname.split('/').filter(Boolean);
+        slug = segs[segs.length - 1];
+    } catch {
+        slug = pageUrl;
+    }
+
+    let gameData = null;
+
+    // 1. Try Site Integrity API (which returns all existing file items and direct URLs)
+    if (SYNC_TOKEN) {
+        try {
+            console.log(`📡 Querying site API for game details (slug: ${slug})...`);
+            const apiUrl = `${SITE_URL}/api/v1/games/integrity/single?target=${encodeURIComponent(pageUrl)}`;
+            const res = await requestUrl(apiUrl, {
+                headers: {
+                    'Authorization': `Bearer ${SYNC_TOKEN}`,
+                    'X-Sync-Token': SYNC_TOKEN
+                }
+            });
+            if (res && res.data && res.data.data) {
+                gameData = res.data.data;
+                console.log(`✅ Loaded game from API: "${gameData.title}" (ID: ${gameData.id}, ${gameData.files ? gameData.files.length : 0} files)`);
+            }
+        } catch (apiErr) {
+            console.warn(`⚠️ Warning: Site integrity API lookup failed: ${apiErr.message}`);
+        }
+    }
+
+    // 2. If API was not available or didn't return files, scrape the HTML page
+    if (!gameData || !gameData.files || gameData.files.length === 0) {
+        console.log(`📄 Parsing HTML page directly: ${pageUrl}...`);
+        try {
+            const htmlRes = await requestUrl(pageUrl);
+            const html = htmlRes.raw || '';
+
+            // Extract title
+            const titleMatch = html.match(/<h1[^>]*>([^<]+)<\/h1>/i) || html.match(/<title>([^<]+)<\/title>/i);
+            const title = titleMatch ? titleMatch[1].replace(/\|.*$/i, '').replace(/دانلود بازی/gi, '').trim() : slug;
+
+            // Extract all download links
+            const fileLinks = [];
+            const linkRegex = /href=["']([^"']*(?:\/downloads\/file\/[0-9]+|abrehamrahi\.ir[^"']*|\.(?:rar|zip|7z|nsp|xci|nsz)[^"']*))["']/gi;
+            let match;
+            while ((match = linkRegex.exec(html)) !== null) {
+                let link = match[1];
+                if (link.startsWith('/')) {
+                    link = `${SITE_URL}${link}`;
+                }
+                if (!fileLinks.includes(link)) {
+                    fileLinks.push(link);
+                }
+            }
+
+            console.log(`🔗 Extracted ${fileLinks.length} download link(s) from page HTML.`);
+
+            gameData = {
+                id: gameData ? gameData.id : null,
+                title: gameData && gameData.title ? gameData.title : title,
+                slug: slug,
+                system_platform: 'Nintendo Switch',
+                files: fileLinks.map((link, idx) => ({
+                    id: idx + 1,
+                    title: `${title} Part ${idx + 1}`,
+                    file_name: path.basename(new URL(link, SITE_URL).pathname) || `part_${idx + 1}.rar`,
+                    file_type: idx === 0 ? 'base_game' : 'update',
+                    download_url: link,
+                    password: ARCHIVE_PASSWORD
+                }))
+            };
+        } catch (htmlErr) {
+            console.error(`❌ Failed to fetch HTML page: ${htmlErr.message}`);
+            if (!gameData) throw htmlErr;
+        }
+    }
+
+    return gameData;
+}
+
+/**
+ * Group files by section (e.g. Base Game, Update, DLC)
+ */
+function groupFilesBySection(files) {
+    const groups = {};
+    files.forEach(file => {
+        const type = (file.file_type || 'base_game').toLowerCase();
+        const ver = file.version || 'v1.0.0';
+        const key = `${type}_${ver}`;
+        if (!groups[key]) {
+            groups[key] = {
+                key,
+                file_type: type,
+                version: ver,
+                total_parts: file.total_parts || 1,
+                files: []
+            };
+        }
+        groups[key].files.push(file);
+    });
+
+    // Sort by part number
+    Object.values(groups).forEach(g => {
+        g.files.sort((a, b) => (a.part_number || 1) - (b.part_number || 1));
+    });
+
+    return Object.values(groups);
+}
+
+/**
+ * High-speed downloader via aria2c or curl
+ */
+function downloadFile(url, destPath) {
+    const userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+    const referer = `${SITE_URL}/`;
+
+    const checkAria = spawnSync('which', ['aria2c']);
+    if (checkAria.status === 0) {
+        const dir = path.dirname(destPath);
+        const outName = path.basename(destPath);
+        const res = spawnSync('aria2c', [
+            '-x', '16',
+            '-s', '16',
+            '-j', '1',
+            '-k', '1M',
+            '--min-split-size=1M',
+            '--max-connection-per-server=16',
+            '--disk-cache=64M',
+            '--check-certificate=false',
+            `--user-agent=${userAgent}`,
+            `--referer=${referer}`,
+            '--header=Accept: */*',
+            '--dir', dir,
+            '--out', outName,
+            url
+        ], { stdio: 'inherit' });
+
+        if (res.status === 0 && fs.existsSync(destPath) && fs.statSync(destPath).size > 0) {
+            return true;
+        }
+    }
+
+    console.log(`🔄 Downloading via curl...`);
+    const res = spawnSync('curl', [
+        '-L',
+        '-f',
+        '-k',
+        '-A', userAgent,
+        '-e', referer,
+        '-H', 'Accept: */*',
+        '-o', destPath,
+        url
+    ], { stdio: 'inherit' });
+
+    return res.status === 0 && fs.existsSync(destPath) && fs.statSync(destPath).size > 0;
+}
+
+/**
+ * Extract downloaded archive(s) (RAR/ZIP/7Z) to extract raw .nsp / .xci
+ */
+function extractArchiveSet(extractDir, firstArchiveFile, password = ARCHIVE_PASSWORD) {
+    const ext = path.extname(firstArchiveFile).toLowerCase();
+    const passArg = password ? `-p"${password}"` : '-p-';
+
+    console.log(`    📦 Extracting archive set: ${path.basename(firstArchiveFile)} with password '${password}'...`);
+
+    let extracted = false;
+
+    // 1. Try Unrar / Rar
+    const checkUnrar = spawnSync('which', ['unrar']).status === 0 ? 'unrar' : (spawnSync('which', ['rar']).status === 0 ? 'rar' : null);
+    if (checkUnrar && (ext === '.rar' || firstArchiveFile.includes('.part'))) {
+        try {
+            const res = spawnSync(checkUnrar, ['x', '-o+', '-y', passArg, firstArchiveFile, `${extractDir}/`], { stdio: 'inherit' });
+            if (res.status === 0) extracted = true;
+        } catch { }
+    }
+
+    // 2. Try 7z fallback
+    if (!extracted) {
+        try {
+            const p7Arg = password ? `-p${password}` : '-p';
+            const res = spawnSync('7z', ['x', '-y', p7Arg, `-o${extractDir}`, firstArchiveFile], { stdio: 'inherit' });
+            if (res.status === 0) extracted = true;
+        } catch { }
+    }
+
+    if (!extracted) {
+        throw new Error(`Failed to extract archive: ${path.basename(firstArchiveFile)}`);
+    }
+
+    // Find extracted ROM files (.nsp, .xci, .nsz, .nup)
+    const findRomFiles = (dir) => {
+        let results = [];
+        const list = fs.readdirSync(dir);
+        for (const f of list) {
+            const fullPath = path.join(dir, f);
+            const stat = fs.statSync(fullPath);
+            if (stat.isDirectory()) {
+                results = results.concat(findRomFiles(fullPath));
+            } else if (/\.(nsp|xci|nsz|xcz|nup)$/i.test(f) || stat.size > 20 * 1024 * 1024) {
+                results.push(fullPath);
+            }
+        }
+        return results;
+    };
+
+    const candidates = findRomFiles(extractDir);
+    if (candidates.length === 0) {
+        throw new Error('Archive extracted successfully but no ROM file was found inside.');
+    }
+
+    const romExts = candidates.filter(f => /\.(nsp|xci|nsz|xcz|nup)$/i.test(f));
+    const pool = romExts.length > 0 ? romExts : candidates;
+    pool.sort((a, b) => fs.statSync(b).size - fs.statSync(a).size);
+
+    return pool[0];
+}
+
+/**
+ * Compress raw .nsp into .nsz using the `nsz` CLI tool
+ */
+function compressNspToNsz(romPath, outputDir) {
     const ext = path.extname(romPath).toLowerCase();
 
-    // If it's already an NSZ, XCZ or NUP, return as is
     if (ext === '.nsz') {
-        console.log(`    ⚡ File is already an NSZ compressed file: ${path.basename(romPath)}`);
+        console.log(`    ⚡ File is already an NSZ package: ${path.basename(romPath)}`);
         return romPath;
     }
     if (ext === '.xcz' || ext === '.nup') {
@@ -283,9 +379,8 @@ function compressNspToNsz(romPath, destDir) {
     if (ext === '.nsp' || ext === '.xci') {
         console.log(`    🗜️ Compressing "${path.basename(romPath)}" (${formatBytes(fs.statSync(romPath).size)}) to NSZ format...`);
         const targetNszName = path.basename(romPath, ext) + (ext === '.xci' ? '.xcz' : '.nsz');
-        const expectedNszPath = path.join(destDir, targetNszName);
+        const expectedNszPath = path.join(outputDir, targetNszName);
 
-        // Check if nsz CLI is available
         let hasNsz = false;
         try {
             execSync('nsz --version || python3 -m nsz --version', { stdio: 'ignore' });
@@ -293,26 +388,24 @@ function compressNspToNsz(romPath, destDir) {
         } catch { }
 
         if (!hasNsz) {
-            console.warn(`    ⚠️ Warning: 'nsz' CLI tool not found in PATH. Uploading uncompressed ${ext.toUpperCase()} directly.`);
+            console.warn(`    ⚠️ Warning: 'nsz' tool not found in PATH. Uploading raw ${ext.toUpperCase()} directly.`);
             return romPath;
         }
 
-        const cmd = `nsz -C -K -t ${NSZ_THREADS} -o "${destDir}" "${romPath}"`;
+        const cmd = `nsz -C -K -t ${NSZ_THREADS} -o "${outputDir}" "${romPath}"`;
         console.log(`    Running: ${cmd}`);
         execSync(cmd, { stdio: 'inherit' });
 
         if (fs.existsSync(expectedNszPath)) {
             const origSize = fs.statSync(romPath).size;
             const newSize = fs.statSync(expectedNszPath).size;
-            const savedPercent = ((origSize - newSize) / origSize * 100).toFixed(1);
-            console.log(`    ✅ NSZ compression complete: "${targetNszName}" (${formatBytes(newSize)}) [Saved ${savedPercent}% space]`);
+            const saved = ((origSize - newSize) / origSize * 100).toFixed(1);
+            console.log(`    ✅ NSZ compression complete: "${targetNszName}" (${formatBytes(newSize)}) [Saved ${saved}% space]`);
 
-            // Clean up original uncompressed .nsp file
             try { fs.unlinkSync(romPath); } catch { }
-
             return expectedNszPath;
         } else {
-            console.warn(`    ⚠️ Expected NSZ file was not found at ${expectedNszPath}. Reverting to original ROM.`);
+            console.warn(`    ⚠️ NSZ output file not found at ${expectedNszPath}. Keeping original file.`);
             return romPath;
         }
     }
@@ -329,147 +422,109 @@ function cleanFolderName(title) {
 
 async function run() {
     console.log('===============================================================');
-    console.log('🎮 Nintendo Switch Game Downloader & NSZ Cloud Uploader');
-    console.log('⚡ Direct upload to AbreHamrahi without RAR packaging');
+    console.log('🎮 Ninten2 Game Downloader, NSZ Compressor & AbreHamrahi Uploader');
+    console.log('⚡ Direct Cloud Upload without RAR packaging');
     console.log('===============================================================');
 
     fs.mkdirSync(DEST_DIR, { recursive: true });
 
-    // 1. Authenticate with AbreHamrahi
+    // 1. Authenticate with AbreHamrahi Cloud
     console.log('🔑 Authenticating with AbreHamrahi Cloud Storage...');
     const accessToken = await getAccessToken(REFRESH_TOKEN);
     console.log('✅ AbreHamrahi authentication successful!\n');
 
-    let gameData = null;
-    let selectedFiles = [];
+    // 2. Fetch game details & existing file links from ninten2.ir
+    const game = await fetchGameDataFromNinten2(TARGET_PAGE_URL);
+    console.log(`\n📋 Target Game: "${game.title}" (Platform: ${game.system_platform || 'Nintendo Switch'})`);
 
-    if (TARGET_PAGE_URL) {
-        console.log(`🔍 Scraping game page: ${TARGET_PAGE_URL}`);
-        try {
-            gameData = await scrapeGame(TARGET_PAGE_URL, { resolveMirrors: true });
-        } catch (err) {
-            console.error(`❌ Failed to scrape game page: ${err.message}`);
-            // Fallback gameData
-            const fallbackSlug = TARGET_PAGE_URL.split('/').filter(Boolean).pop();
-            const cleanName = fallbackSlug.replace(/-/g, ' ').replace(/\b\w/g, l => l.toUpperCase());
-            gameData = {
-                title: cleanName,
-                downloads: []
-            };
-        }
-    } else {
-        gameData = {
-            title: 'Nintendo Switch Game',
-            downloads: []
-        };
-    }
+    const sectionGroups = groupFilesBySection(game.files || []);
+    console.log(`📦 Found ${sectionGroups.length} package section(s) to process.\n`);
 
-    console.log(`📋 Game Title: "${gameData.title}"`);
+    const platformFolder = (game.system_platform || 'Nintendo Switch') === 'Nintendo Switch 2' ? 'Nintendo_Switch_2' : 'Nintendo_Switch';
+    const gameFolderName = `${platformFolder}/${cleanFolderName(game.title)}`;
 
-    // Prepare files to process
-    if (DIRECT_ROM_URL) {
-        console.log(`⚡ Using manual direct ROM URL: ${DIRECT_ROM_URL}`);
-        selectedFiles.push({
-            name: `${gameData.title} Base Game`,
-            server: 'Manual Direct Link',
-            type: 'Base Game',
-            version: 'v1.0.0',
-            directUrl: DIRECT_ROM_URL,
-            mirrors: [{
-                directUrl: DIRECT_ROM_URL,
-                server: 'Manual Direct Link',
-                name: `${gameData.title} Base Game`,
-                type: 'Base Game'
-            }]
-        });
-    } else if (gameData.downloads && gameData.downloads.length > 0) {
-        // Collect all download items from gameData
-        selectedFiles = gameData.downloads;
-    }
+    const finalUploadedFiles = [];
 
-    if (selectedFiles.length === 0) {
-        console.error('❌ No download links found for this game.');
-        process.exit(1);
-    }
+    // 3. Process each section (e.g. Base Game, Update, DLC)
+    for (let sIdx = 0; sIdx < sectionGroups.length; sIdx++) {
+        const group = sectionGroups[sIdx];
+        console.log(`===============================================================`);
+        console.log(`📂 [Section ${sIdx + 1}/${sectionGroups.length}] Processing ${group.file_type.toUpperCase()} (${group.files.length} part(s))`);
+        console.log(`===============================================================`);
 
-    console.log(`📦 Found ${selectedFiles.length} file item(s) to process.\n`);
-
-    const platformFolder = SYSTEM_PLATFORM === 'Nintendo Switch 2' ? 'Nintendo_Switch_2' : (SYSTEM_PLATFORM === 'Homebrew' ? 'Homebrew' : 'Nintendo_Switch');
-    const gameFolderName = `${platformFolder}/${cleanFolderName(gameData.title)}`;
-
-    const uploadedFiles = [];
-
-    for (let i = 0; i < selectedFiles.length; i++) {
-        const fileItem = selectedFiles[i];
-        console.log(`---------------------------------------------------------------`);
-        console.log(`[${i + 1}/${selectedFiles.length}] 🚀 Processing: ${fileItem.name} (${fileItem.type || 'Game File'})`);
-
-        const subFolder = fileItem.type === 'Base Game' ? 'Base_Game' : (fileItem.type === 'Update' ? 'Updates' : 'DLC');
+        const subFolder = group.file_type === 'base_game' ? 'Base_Game' : (group.file_type === 'update' ? 'Updates' : 'DLC');
         const targetHamrahiFolder = `${gameFolderName}/${subFolder}`;
 
-        console.log(`📁 Target AbreHamrahi Folder: "${targetHamrahiFolder}"`);
+        console.log(`📁 Target Cloud Folder: "${targetHamrahiFolder}"`);
         const folderId = await resolveFolderPath(accessToken, targetHamrahiFolder, REFRESH_TOKEN);
 
-        const mirrors = fileItem.mirrors && fileItem.mirrors.length > 0 ? fileItem.mirrors : [{ directUrl: fileItem.directUrl || fileItem.url }];
+        const sectionDir = path.join(DEST_DIR, `section_${Date.now()}_${sIdx}`);
+        fs.mkdirSync(sectionDir, { recursive: true });
 
-        let downloadedPath = null;
-        let lastDlError = null;
+        // Download all parts for this section
+        const downloadedPartPaths = [];
+        let downloadFailed = false;
 
-        for (let mIdx = 0; mIdx < mirrors.length; mIdx++) {
-            const mirror = mirrors[mIdx];
-            let sourceUrl = mirror.directUrl || mirror.url;
+        for (let pIdx = 0; pIdx < group.files.length; pIdx++) {
+            const fileItem = group.files[pIdx];
+            console.log(`\n⬇️ Downloading Part ${pIdx + 1}/${group.files.length}: ${fileItem.title || fileItem.file_name}`);
 
-            if (!sourceUrl && mirror.intermediateUrl) {
+            let fileName = fileItem.file_name;
+            if (!fileName) {
                 try {
-                    sourceUrl = await resolveDirectDownloadLink(mirror.intermediateUrl, { referer: TARGET_PAGE_URL });
-                } catch (resErr) {
-                    console.warn(`    ⚠️ Failed to resolve mirror ${mIdx + 1}: ${resErr.message}`);
-                    continue;
+                    fileName = path.basename(new URL(fileItem.download_url).pathname);
+                } catch {
+                    fileName = `part_${pIdx + 1}.rar`;
                 }
             }
+            if (!fileName.includes('.')) fileName += '.rar';
 
-            if (!sourceUrl) continue;
+            // Ensure distinct file names for multipart
+            if (group.files.length > 1 && !fileName.toLowerCase().includes('.part') && !fileName.match(/\.r\d{2}$/i)) {
+                fileName = `archive_${group.file_type}_part${pIdx + 1}.rar`;
+            }
 
-            const tempName = `download_${Date.now()}_temp_${mIdx}.tmp`;
-            const tempLocalPath = path.join(DEST_DIR, tempName);
+            const localFilePath = path.join(sectionDir, fileName);
+            const ok = downloadFile(fileItem.download_url, localFilePath);
 
-            try {
-                console.log(`    📥 [Mirror ${mIdx + 1}/${mirrors.length}] Downloading from: ${sourceUrl}`);
-                await downloadRomFile(sourceUrl, tempLocalPath);
-                downloadedPath = tempLocalPath;
+            if (!ok || !fs.existsSync(localFilePath) || fs.statSync(localFilePath).size === 0) {
+                console.error(`❌ Failed to download file: ${fileItem.title || fileItem.download_url}`);
+                downloadFailed = true;
                 break;
-            } catch (dlErr) {
-                lastDlError = dlErr;
-                console.warn(`    ⚠️ Mirror ${mIdx + 1} failed: ${dlErr.message}`);
-                if (fs.existsSync(tempLocalPath)) {
-                    try { fs.unlinkSync(tempLocalPath); } catch { }
-                }
             }
+
+            downloadedPartPaths.push(localFilePath);
         }
 
-        if (!downloadedPath) {
-            console.error(`❌ Failed to download file "${fileItem.name}" from all mirrors: ${lastDlError?.message}`);
+        if (downloadFailed || downloadedPartPaths.length === 0) {
+            console.error(`❌ Skipping section ${group.file_type} due to download failure.`);
+            try { fs.rmSync(sectionDir, { recursive: true, force: true }); } catch { }
             continue;
         }
 
-        // Step 1: Decompress archive (RAR/ZIP/7Z) to extract raw .nsp / .xci
+        // Step 4: Extract archives to get clean ROM
         let rawRomPath = null;
-        try {
-            rawRomPath = extractArchiveIfNeeded(downloadedPath, DEST_DIR);
-        } catch (extErr) {
-            console.error(`❌ Failed extraction: ${extErr.message}`);
-            if (fs.existsSync(downloadedPath)) {
-                try { fs.unlinkSync(downloadedPath); } catch { }
+        const firstPart = downloadedPartPaths[0];
+        const isArchive = /\.(rar|zip|7z|part1\.rar|001)$/i.test(firstPart);
+
+        if (isArchive) {
+            try {
+                rawRomPath = extractArchiveSet(sectionDir, firstPart, ARCHIVE_PASSWORD);
+            } catch (extErr) {
+                console.error(`❌ Extraction error: ${extErr.message}`);
+                try { fs.rmSync(sectionDir, { recursive: true, force: true }); } catch { }
+                continue;
             }
-            continue;
+        } else {
+            rawRomPath = firstPart;
         }
 
-        // Step 2: Compress .nsp to .nsz
+        // Step 5: Compress raw NSP to NSZ
         let finalRomPath = rawRomPath;
         try {
-            finalRomPath = compressNspToNsz(rawRomPath, DEST_DIR);
+            finalRomPath = compressNspToNsz(rawRomPath, sectionDir);
         } catch (compErr) {
-            console.warn(`⚠️ Compression error (${compErr.message}). Using raw ROM instead.`);
+            console.warn(`⚠️ Compression failed (${compErr.message}). Using raw ROM.`);
             finalRomPath = rawRomPath;
         }
 
@@ -478,7 +533,7 @@ async function run() {
 
         console.log(`\n☁️ Uploading "${finalFileName}" (${formatBytes(finalFileSize)}) directly to AbreHamrahi without RAR...`);
 
-        // Step 3: Check if already exists in Hamrahi
+        // Step 6: Upload directly to AbreHamrahi
         let uploadResult = null;
         if (!FORCE_REUPLOAD) {
             const existing = await findExistingFileInHamrahi(accessToken, folderId, [finalFileName], REFRESH_TOKEN);
@@ -488,37 +543,62 @@ async function run() {
             }
         }
 
-        // Step 4: Upload file to AbreHamrahi
         if (!uploadResult) {
             uploadResult = await uploadFileToHamrahi(accessToken, finalRomPath, folderId, finalFileName, REFRESH_TOKEN);
         }
 
         if (!uploadResult || !uploadResult.public_url) {
-            console.error(`❌ Failed to get public link for: ${finalFileName}`);
+            console.error(`❌ Upload failed for: ${finalFileName}`);
         } else {
             console.log(`🎉 Successfully Uploaded!`);
             console.log(`🔗 Public Download Link: ${uploadResult.public_url}\n`);
 
-            uploadedFiles.push({
+            finalUploadedFiles.push({
+                file_type: group.file_type,
+                title: `${cleanGameTitle(game.title)} ${group.file_type.toUpperCase()} (NSZ)`,
                 file_name: finalFileName,
-                file_type: fileItem.type || 'Base Game',
                 file_size: formatBytes(finalFileSize),
+                file_format: 'NSZ',
                 download_url: uploadResult.public_url,
+                password: '',
+                part_number: 1,
+                total_parts: 1,
+                server_name: 'سرور اختصاصی مستقیم ابر همراهی (نیم‌بها)',
                 folder_path: targetHamrahiFolder
             });
         }
 
-        // Clean up final local file
-        if (fs.existsSync(finalRomPath)) {
-            try { fs.unlinkSync(finalRomPath); } catch { }
-        }
+        // Cleanup section directory
+        try { fs.rmSync(sectionDir, { recursive: true, force: true }); } catch { }
     }
 
     console.log('===============================================================');
-    console.log(`🏁 All done! Processed and uploaded ${uploadedFiles.length} file(s) as NSZ.`);
+    console.log(`🏁 Complete! Uploaded ${finalUploadedFiles.length} NSZ file(s).`);
     console.log('===============================================================');
-    for (const uf of uploadedFiles) {
-        console.log(`• ${uf.file_name} (${uf.file_size}): ${uf.download_url}`);
+    for (const f of finalUploadedFiles) {
+        console.log(`• [${f.file_type.toUpperCase()}] ${f.file_name} (${f.file_size}): ${f.download_url}`);
+    }
+
+    // Step 7: Update game download links on ninten2.ir if API is enabled
+    if (UPDATE_SITE_LINKS && SYNC_TOKEN && game.id && finalUploadedFiles.length > 0) {
+        console.log(`\n🔄 Updating download links on ninten2.ir for game #${game.id}...`);
+        try {
+            const updateRes = await requestUrl(`${SITE_URL}/api/v1/games/queue/sync-files`, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': `Bearer ${SYNC_TOKEN}`,
+                    'X-Sync-Token': SYNC_TOKEN
+                },
+                body: {
+                    game_id: game.id,
+                    files: finalUploadedFiles
+                }
+            });
+            console.log(`✅ Site updated: ${updateRes.data?.message || 'Download links updated successfully!'}`);
+        } catch (updErr) {
+            console.warn(`⚠️ Warning: Could not update links on site API: ${updErr.message}`);
+        }
     }
 }
 
