@@ -383,20 +383,32 @@ function compressNspToNsz(romPath, outputDir) {
         const targetNszName = path.basename(romPath, ext) + (ext === '.xci' ? '.xcz' : '.nsz');
         const expectedNszPath = path.join(outputDir, targetNszName);
 
-        let hasNsz = false;
+        // Find nsz binary or python -m nsz
+        let nszCmd = null;
         try {
-            execSync('nsz --version || python3 -m nsz --version', { stdio: 'ignore' });
-            hasNsz = true;
-        } catch { }
+            execSync('nsz --version', { stdio: 'ignore' });
+            nszCmd = 'nsz';
+        } catch {
+            try {
+                execSync('python3 -m nsz --version || python -m nsz --version', { stdio: 'ignore' });
+                nszCmd = 'python3 -m nsz';
+            } catch { }
+        }
 
-        if (!hasNsz) {
-            console.warn(`    ⚠️ Warning: 'nsz' tool not found in PATH. Uploading raw ${ext.toUpperCase()} directly.`);
+        if (!nszCmd) {
+            console.warn(`    ⚠️ Warning: 'nsz' tool not found in PATH or python module. Uploading raw ${ext.toUpperCase()} directly.`);
             return romPath;
         }
 
-        const cmd = `nsz -C -K -t ${NSZ_THREADS} -o "${outputDir}" "${romPath}"`;
+        const keysPath = path.join(process.env.HOME || '/home/runner', '.switch', 'prod.keys');
+        const keysArg = fs.existsSync(keysPath) ? `-K "${keysPath}"` : '-K';
+        const cmd = `${nszCmd} -C ${keysArg} -t ${NSZ_THREADS} -o "${outputDir}" "${romPath}"`;
         console.log(`    Running: ${cmd}`);
-        execSync(cmd, { stdio: 'inherit' });
+        try {
+            execSync(cmd, { stdio: 'inherit' });
+        } catch (execErr) {
+            console.warn(`    ⚠️ nsz compression command failed: ${execErr.message}`);
+        }
 
         if (fs.existsSync(expectedNszPath)) {
             const origSize = fs.statSync(romPath).size;

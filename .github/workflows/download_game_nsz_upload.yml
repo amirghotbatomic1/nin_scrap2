@@ -50,7 +50,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y aria2 rar unrar p7zip-full zip unzip curl
           python -m pip install --upgrade pip
-          pip install nsz
+          pip install --no-cache-dir nsz
+          which nsz || python -m nsz --version
 
       - name: 🔑 Setup Nintendo Switch Keys (Optional)
         run: |
