@@ -69,7 +69,11 @@ jobs:
           SITE_URL: ${{ vars.SITE_URL || secrets.SITE_URL || 'https://ninten2.ir' }}
           SYNC_API_TOKEN: ${{ secrets.SYNC_API_TOKEN || vars.SYNC_API_TOKEN }}
         run: |
-          cd scripts/youtube-downloader
+          # Check if running from repo root or subfolder
+          if [ -d "scripts/youtube-downloader" ]; then
+            cd scripts/youtube-downloader
+          fi
+          
           node sync_games_nsz.cjs \
             --url "${{ github.event.inputs.game_page_url }}" \
             --password "${{ github.event.inputs.archive_password }}"
