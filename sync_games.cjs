@@ -1361,7 +1361,12 @@ async function run() {
                                 try {
                                     dlResult = await downloadRomFile(sourceUrl, tempLocalFilePath);
                                     console.log(`\n    ✅ Downloaded successfully from Mirror ${mIdx + 1}: ${formatBytes(dlResult.totalBytes)}`);
-                                    downloadedFilePath = tempLocalFilePath;
+
+                                    // Validate downloaded file header & magic bytes immediately
+                                    console.log(`    🔍 Inspecting file header & magic bytes...`);
+                                    const isSwitch2Game = currentPlatform === 'Nintendo Switch 2';
+                                    const validRomPath = processAndValidateRomFile(tempLocalFilePath, DEST_DIR, isSwitch2Game);
+                                    downloadedFilePath = validRomPath;
                                     break;
                                 } catch (dlErr) {
                                     lastDlError = dlErr;
@@ -1383,7 +1388,12 @@ async function run() {
                                                 console.log(`    📥 Retrying mirror ${mIdx + 1} with freshly resolved direct URL...`);
                                                 dlResult = await downloadRomFile(sourceUrl, tempLocalFilePath);
                                                 console.log(`\n    ✅ Downloaded successfully on retry from Mirror ${mIdx + 1}: ${formatBytes(dlResult.totalBytes)}`);
-                                                downloadedFilePath = tempLocalFilePath;
+
+                                                // Validate on retry as well
+                                                console.log(`    🔍 Inspecting file header & magic bytes...`);
+                                                const isSwitch2Game = currentPlatform === 'Nintendo Switch 2';
+                                                const validRomPath = processAndValidateRomFile(tempLocalFilePath, DEST_DIR, isSwitch2Game);
+                                                downloadedFilePath = validRomPath;
                                                 break;
                                             }
                                         } catch (retryErr) {
@@ -1404,11 +1414,10 @@ async function run() {
                                 throw lastDlError || new Error(`All ${fileItem.mirrors.length} mirror(s) failed for file: ${fileItem.name}`);
                             }
 
-                            // Step B: Validate header magic bytes & auto-extract source RAR/ZIP if required
-                            console.log(`    🔍 Inspecting file header & magic bytes...`);
-                            const isSwitch2Game = currentPlatform === 'Nintendo Switch 2';
-                            const validRomPath = processAndValidateRomFile(downloadedFilePath, DEST_DIR, isSwitch2Game);
+                            let validRomPath = downloadedFilePath;
                             if (multiPartTempDir && fs.existsSync(multiPartTempDir)) {
+                                const isSwitch2Game = currentPlatform === 'Nintendo Switch 2';
+                                validRomPath = processAndValidateRomFile(downloadedFilePath, DEST_DIR, isSwitch2Game);
                                 try { fs.rmSync(multiPartTempDir, { recursive: true, force: true }); } catch { }
                             }
 

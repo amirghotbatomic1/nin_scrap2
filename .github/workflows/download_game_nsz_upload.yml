@@ -1,0 +1,95 @@
+name: 🎮 Download Game, Compress to NSZ & Upload to AbreHamrahi
+
+on:
+  workflow_dispatch:
+    inputs:
+      page_url:
+        description: '🔗 لینک صفحه بازی در سایت (یا سایت منبع مانند NSWPedia/Switch-Romz)'
+        required: true
+        type: string
+      direct_rom_url:
+        description: '⚡ لینک مستقیم فایل بازی/آرشیو فشرده (اختیاری - در صورت وجود مستقیماً دانلود می‌شود)'
+        required: false
+        type: string
+      platform:
+        description: '🎮 پلتفرم عنوان'
+        required: false
+        default: 'Nintendo Switch'
+        type: choice
+        options:
+          - 'Nintendo Switch'
+          - 'Nintendo Switch 2'
+          - 'Homebrew'
+
+jobs:
+  download-compress-upload:
+    name: ⚡ Extract, NSZ Compress & Direct Upload
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: 🧹 Free Disk Space (Maximize Runner Space ~70GB+)
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: 📥 Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: ⚙️ Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: 🐍 Setup Python & Install NSZ
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: 📦 Install High-Speed Download, Decompression & NSZ Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y aria2 rar unrar p7zip-full zip unzip
+          python -m pip install --upgrade pip
+          pip install nsz
+
+      - name: 🔑 Setup Nintendo Switch Keys (Optional)
+        run: |
+          mkdir -p ~/.switch
+          if [ -n "${{ secrets.PROD_KEYS }}" ]; then
+            echo "${{ secrets.PROD_KEYS }}" > ~/.switch/prod.keys
+            echo "✅ Installed prod.keys from secrets."
+          else
+            echo "⚡ Downloading prod.keys from archive..."
+            curl -sL "https://archive.org/download/nspk1901/prod.keys" -o ~/.switch/prod.keys || true
+          fi
+
+      - name: 🚀 Run NSZ Compression & Cloud Upload Pipeline
+        id: pipeline_step
+        env:
+          ABREHAMRAHI_REFRESH_TOKEN: ${{ secrets.ABREHAMRAHI_REFRESH_TOKEN }}
+          SITE_URL: ${{ vars.SITE_URL || secrets.SITE_URL }}
+          SYNC_API_TOKEN: ${{ secrets.SYNC_API_TOKEN || vars.SYNC_API_TOKEN }}
+        run: |
+          CMD="node sync_games_nsz.cjs --url \"${{ github.event.inputs.page_url }}\" --platform \"${{ github.event.inputs.platform }}\""
+
+          if [ -n "${{ github.event.inputs.direct_rom_url }}" ]; then
+            CMD="$CMD --direct-rom-url \"${{ github.event.inputs.direct_rom_url }}\""
+          fi
+
+          echo "🚀 Executing NSZ conversion and direct upload pipeline..."
+          eval $CMD
+
+      - name: 📋 Display Summary
+        if: always()
+        run: |
+          echo "### 🎮 تبدیل بازی به NSZ و آپلود مستقیم به ابر همراهی انجام شد!" >> $GITHUB_STEP_SUMMARY
+          echo "- **زمان اجرا:** $(date -u)" >> $GITHUB_STEP_SUMMARY
+          echo "- **وضعیت:** فایل‌ها بدون فشرده‌سازی RAR و با فرمت فشرده NSZ آپلود شدند." >> $GITHUB_STEP_SUMMARY
