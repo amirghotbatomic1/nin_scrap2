@@ -383,31 +383,51 @@ function compressNspToNsz(romPath, outputDir) {
         const targetNszName = path.basename(romPath, ext) + (ext === '.xci' ? '.xcz' : '.nsz');
         const expectedNszPath = path.join(outputDir, targetNszName);
 
-        // Find nsz binary or python -m nsz
-        let nszCmd = null;
-        try {
-            execSync('nsz --version', { stdio: 'ignore' });
-            nszCmd = 'nsz';
-        } catch {
+        // Find working python / nsz executable
+        const candidates = [
+            'nsz',
+            '/usr/local/bin/nsz',
+            '/usr/bin/nsz',
+            'python3 -m nsz',
+            'python -m nsz'
+        ];
+
+        let chosenCmd = null;
+        for (const cand of candidates) {
             try {
-                execSync('python3 -m nsz --version || python -m nsz --version', { stdio: 'ignore' });
-                nszCmd = 'python3 -m nsz';
+                execSync(`${cand} --help`, { stdio: 'pipe' });
+                chosenCmd = cand;
+                break;
             } catch { }
         }
 
-        if (!nszCmd) {
+        if (!chosenCmd) {
             console.warn(`    ⚠️ Warning: 'nsz' tool not found in PATH or python module. Uploading raw ${ext.toUpperCase()} directly.`);
             return romPath;
         }
 
-        const keysPath = path.join(process.env.HOME || '/home/runner', '.switch', 'prod.keys');
-        const keysArg = fs.existsSync(keysPath) ? `-K "${keysPath}"` : '-K';
-        const cmd = `${nszCmd} -C ${keysArg} -t ${NSZ_THREADS} -o "${outputDir}" "${romPath}"`;
+        console.log(`    ⚙️ Using NSZ tool via: "${chosenCmd}"`);
+
+        // Locate prod.keys if available
+        const possibleKeyPaths = [
+            path.join(process.env.HOME || '/home/runner', '.switch', 'prod.keys'),
+            '/home/runner/.switch/prod.keys',
+            path.join(process.cwd(), 'prod.keys')
+        ];
+        let keysArg = '';
+        for (const kp of possibleKeyPaths) {
+            if (fs.existsSync(kp)) {
+                keysArg = `--keys "${kp}"`;
+                break;
+            }
+        }
+
+        const cmd = `${chosenCmd} -C ${keysArg} -t ${NSZ_THREADS} -o "${outputDir}" "${romPath}"`;
         console.log(`    Running: ${cmd}`);
         try {
             execSync(cmd, { stdio: 'inherit' });
         } catch (execErr) {
-            console.warn(`    ⚠️ nsz compression command failed: ${execErr.message}`);
+            console.error(`    ❌ nsz compression failed: ${execErr.message}`);
         }
 
         if (fs.existsSync(expectedNszPath)) {
