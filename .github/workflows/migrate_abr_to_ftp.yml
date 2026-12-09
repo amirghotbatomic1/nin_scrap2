@@ -45,6 +45,11 @@ on:
         required: false
         default: '320'
         type: string
+      workers:
+        description: 'انتقال همزمان در هر رانر (۴ تا ۸ منطقی است)'
+        required: false
+        default: '4'
+        type: string
 
 # دو اجرا نباید هم‌زمان روی یک مسیر FTP بنویسند
 concurrency:
@@ -236,7 +241,8 @@ jobs:
             --manifest manifest.json \
             --shard ${{ matrix.shard }} \
             --workdir "$RUNNER_TEMP/abr" \
-            --time-budget "${{ inputs.time_budget }}"
+            --time-budget "${{ inputs.time_budget }}" \
+            --workers "${{ inputs.workers }}"
 
       # فایل‌ها داخل اسکریپت بعد از هر آپلود حذف می‌شوند؛ این برای وقتی است
       # که رانر وسط کار kill شود و فایل نیمه‌کاره باقی بماند

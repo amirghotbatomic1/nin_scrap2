@@ -9,8 +9,9 @@
   check  اتصال و توکن هر دو طرف را در چند ثانیه بررسی می‌کند (قبل از اجرای طولانی)
   plan   کل ابر را پیمایش می‌کند، manifest می‌سازد، تکراری‌ها را حذف می‌کند
          (در هر پوشه فایلی که جدیدتر است می‌ماند) و کار را بین shardها تقسیم می‌کند
-  run    یک shard را اجرا می‌کند: دانلود یک فایل → آپلود FTP → حذف فایل محلی → فایل بعدی
-         هیچ‌وقت بیش از یک فایل روی دیسک نگه داشته نمی‌شود
+  run    یک shard را اجرا می‌کند: دانلود → آپلود FTP → حذف فایل محلی
+         چند فایل به‌صورت موازی (--workers) انتقال می‌یابند، ولی فضای دیسک
+         رزرو می‌شود تا رانر پر نشود؛ بعد از هر فایل، فایل محلی پاک می‌شود
 
 چرا اجرای مجدد بی‌خطر است
 -------------------------
@@ -35,8 +36,10 @@ import ftplib
 import json
 import os
 import posixpath
+import queue
 import shutil
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -617,96 +620,156 @@ def cmd_run(args):
         manifest = json.load(fh)
     shard = manifest["shards"][args.shard]
     files = shard["files"]
+    workers = max(1, min(args.workers, len(files) or 1))
 
-    token = Token(abr_token())
+    raw_token = Token(abr_token())
+    token_lock = threading.Lock()
+
+    class SharedToken:
+        """یک توکن مشترک؛ رفرش آن قفل می‌شود تا همزمان دوتا نشود."""
+        def get(self, force=False):
+            with token_lock:
+                return raw_token.get(force=force)
+
+    token = SharedToken()
     cfg = ftp_config()
 
     workdir = args.workdir
     os.makedirs(workdir, exist_ok=True)
     deadline = time.time() + args.time_budget * 60
+    started_at = time.time()
 
-    done = skipped = failed = 0
-    moved_bytes = 0
+    stats_lock = threading.Lock()
+    disk_cond = threading.Condition()
+    inflight = 0                                    # مجموع بایت رزروشده روی دیسک
+    inbox = queue.Queue()
+    for i, f in enumerate(files, 1):
+        inbox.put((i, f))
+
+    counters = {"done": 0, "skipped": 0, "failed": 0, "moved": 0}
     failures = []
+    local_ftp = threading.local()
 
     print(f"shard {args.shard}: {len(files)} files, "
-          f"{shard['bytes'] / 1073741824:.2f} GiB, budget {args.time_budget} min",
-          flush=True)
+          f"{shard['bytes'] / 1073741824:.2f} GiB, budget {args.time_budget} min, "
+          f"workers {workers}", flush=True)
 
-    ftp = ftp_connect(cfg)
-    try:
-        for i, f in enumerate(files, 1):
-            if time.time() > deadline:
-                print(f"\n! time budget reached after {i - 1} files -- "
-                      f"remaining work resumes on the next run", flush=True)
-                break
+    def worker():
+        nonlocal inflight
+        try:
+            ftp = ftp_connect(cfg)
+        except SystemExit as exc:
+            print(f"! worker connect failed: {exc}", flush=True)
+            return
+        local_ftp.ftp = ftp
+        try:
+            while True:
+                if time.time() > deadline:
+                    return
+                try:
+                    i, f = inbox.get_nowait()
+                except queue.Empty:
+                    return
 
-            remote = posixpath.join(cfg["base"].rstrip("/"),
-                                    f["path"].lstrip("/"))
-            tag = f"[{args.shard}:{i}/{len(files)}]"
-            local = os.path.join(workdir, f"{f['id']}__{os.path.basename(f['path'])}")
+                tag = f"[{args.shard}:{i}/{len(files)}]"
+                remote = posixpath.join(cfg["base"].rstrip("/"),
+                                        f["path"].lstrip("/"))
+                local = os.path.join(workdir, f"{f['id']}__{os.path.basename(f['path'])}")
 
-            # already uploaded on an earlier run?  then never download it
+                # already uploaded on an earlier run?  then never download it
+                try:
+                    if ftp_size(ftp, remote) == f["size"]:
+                        with stats_lock:
+                            counters["skipped"] += 1
+                        print(f"{tag} skip (already on server) {f['path']}", flush=True)
+                        continue
+                except Exception:                    # noqa: BLE001
+                    pass
+
+                # رزرو فضا قبل از دانلود: باworkers موازی دیسک پر نمی‌شود
+                reserved = False
+                with disk_cond:
+                    while True:
+                        free = shutil.disk_usage(workdir).free
+                        if free - inflight >= f["size"] + 512 * 1048576:
+                            inflight += f["size"]
+                            reserved = True
+                            break
+                        if time.time() > deadline:
+                            break
+                        disk_cond.wait(timeout=10)
+                if not reserved:
+                    print(f"{tag} ! not enough disk, will resume next run", flush=True)
+                    return
+
+                print(f"{tag} {f['size'] / 1048576:.1f} MiB  {f['path']}", flush=True)
+                try:
+                    download(f["hash"], local, f["size"], token, deadline)
+                    result = ftp_upload(ftp, local, remote, f["size"])
+                    with stats_lock:
+                        counters["moved"] += f["size"]
+                        if result == "skipped":
+                            counters["skipped"] += 1
+                        else:
+                            counters["done"] += 1
+                    print(f"{tag} ok ({result})", flush=True)
+                except TimeoutError:
+                    print(f"{tag} ! time budget hit, will resume next run", flush=True)
+                    return
+                except Exception as e:               # noqa: BLE001
+                    with stats_lock:
+                        counters["failed"] += 1
+                        failures.append({"path": f["path"], "error": str(e)[:300]})
+                    print(f"{tag} FAILED: {e}", flush=True)
+                    try:
+                        ftp.close()
+                    except Exception:                # noqa: BLE001
+                        pass
+                    try:
+                        ftp = ftp_connect(cfg)       # server may have dropped us
+                        local_ftp.ftp = ftp
+                    except Exception as e2:          # noqa: BLE001
+                        print(f"{tag} reconnect failed: {e2}", flush=True)
+                        return
+                finally:
+                    # the whole point: nothing is kept between files
+                    try:
+                        if os.path.exists(local):
+                            os.remove(local)
+                    except OSError:
+                        pass
+                    with disk_cond:
+                        inflight -= f["size"]
+                        disk_cond.notify_all()
+        finally:
             try:
-                if ftp_size(ftp, remote) == f["size"]:
-                    skipped += 1
-                    print(f"{tag} skip (already on server) {f['path']}", flush=True)
-                    continue
+                ftp.quit()
             except Exception:                        # noqa: BLE001
                 pass
 
-            print(f"{tag} {f['size'] / 1048576:.1f} MiB  {f['path']}", flush=True)
-            try:
-                # keep the runner disk free: one file at a time, always cleaned up
-                free = shutil.disk_usage(workdir).free
-                if free < f["size"] + 512 * 1048576:
-                    print(f"{tag} ! not enough disk ({free / 1073741824:.1f} GiB free), "
-                          f"stopping", flush=True)
-                    break
+    threads = [threading.Thread(target=worker, name=f"abr-w{n}", daemon=True)
+               for n in range(workers)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
 
-                download(f["hash"], local, f["size"], token, deadline)
-                result = ftp_upload(ftp, local, remote, f["size"])
-                moved_bytes += f["size"]
-                if result == "skipped":
-                    skipped += 1
-                else:
-                    done += 1
-                print(f"{tag} ok ({result})", flush=True)
-            except TimeoutError:
-                print(f"{tag} ! time budget hit, will resume next run", flush=True)
-                break
-            except Exception as e:                   # noqa: BLE001
-                failed += 1
-                failures.append({"path": f["path"], "error": str(e)[:300]})
-                print(f"{tag} FAILED: {e}", flush=True)
-                try:
-                    ftp.close()
-                except Exception:                    # noqa: BLE001
-                    pass
-                try:
-                    ftp = ftp_connect(cfg)           # server may have dropped us
-                except Exception as e2:              # noqa: BLE001
-                    print(f"{tag} reconnect failed: {e2}", flush=True)
-            finally:
-                # the whole point: nothing is kept between files
-                for p in (local,):
-                    try:
-                        if os.path.exists(p):
-                            os.remove(p)
-                    except OSError:
-                        pass
-    finally:
-        try:
-            ftp.quit()
-        except Exception:                            # noqa: BLE001
-            pass
+    done = counters["done"]
+    skipped = counters["skipped"]
+    failed = counters["failed"]
+    moved_bytes = counters["moved"]
+    elapsed = max(time.time() - started_at, 0.001)
 
+    rate = moved_bytes / elapsed / 1048576
     summary = {
         "shard": args.shard,
         "uploaded": done,
         "skipped": skipped,
         "failed": failed,
         "moved_gib": round(moved_bytes / 1073741824, 2),
+        "minutes": round(elapsed / 60, 1),
+        "mib_per_s": round(rate, 2),
+        "workers": workers,
         "failures": failures[:50],
     }
     print("\nSHARD SUMMARY " + json.dumps(summary), flush=True)
@@ -743,6 +806,8 @@ def main():
     r.add_argument("--workdir", default=os.environ.get("RUNNER_TEMP", "/tmp"))
     r.add_argument("--time-budget", type=int, default=320,
                    help="minutes before the shard stops gracefully")
+    r.add_argument("--workers", type=int, default=4,
+                   help="parallel file transfers per runner (default 4)")
     r.set_defaults(func=cmd_run)
 
     c = sub.add_parser("check")
