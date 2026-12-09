@@ -45,7 +45,7 @@ on:
         default: false
         type: boolean
       force:
-        description: 'آپلود مجدد حتی اگر فایل از قبل روی هاست باشد'
+        description: 'دانلود و آپلود مجدد جدیدترین‌ها، حتی اگر ftp2_video_url پر باشد'
         required: false
         default: false
         type: boolean

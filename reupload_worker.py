@@ -64,19 +64,25 @@ def headers():
 
 def get_pending():
     url = f"{SITE_URL}/api/v1/sync/pending-ftp2-videos"
-    params = {"limit": LIMIT, "type": TYPE, "include_skipped": "1" if INCLUDE_SKIPPED else "0"}
-    print(f"📡 دریافت لیست از: {url} (limit={LIMIT}, type={TYPE})")
+    params = {
+        "limit": LIMIT,
+        "type": TYPE,
+        "include_skipped": "1" if INCLUDE_SKIPPED else "0",
+        "force": "1" if FORCE else "0",
+    }
+    print(f"📡 دریافت لیست از: {url} (limit={LIMIT}, type={TYPE}, force={'1' if FORCE else '0'})")
 
     res = requests.get(url, headers=headers(), params=params, timeout=30)
     if res.status_code != 200:
         print(f"❌ خطای سرور ({res.status_code}): {res.text}")
-        return None, {}, {}
+        return None, {}, {}, []
 
     data = res.json()
     return (
         data.get("data", []),
         data.get("remaining", {}) or {},
         data.get("without_youtube_source", {}) or {},
+        data.get("without_youtube_source_items", []) or [],
     )
 
 
@@ -143,6 +149,11 @@ def main():
     print("🎬 دانلود مجدد ویدیوها → FTP جدید (FTP2)")
     print("========================================")
     print(f"📏 سقف حجم ویدیو: {MAX_SIZE_MB:g} مگابایت")
+    print(
+        "🔁 حالت FORCE: جدیدترین آیتم‌ها دانلود و آپلود مجدد می‌شوند"
+        if FORCE
+        else "🎯 فقط آیتم‌هایی که ftp2_video_url خالی دارند"
+    )
 
     if not SITE_URL:
         print("❌ متغیر SITE_URL تنظیم نشده است.")
@@ -152,7 +163,7 @@ def main():
         print("❌ متغیر FTP_HOST (از سکرت FTP2_HOST) تنظیم نشده است.")
         return 1
 
-    pending, remaining, without_source = get_pending()
+    pending, remaining, without_source, without_items = get_pending()
     if pending is None:
         return 1
 
@@ -171,6 +182,12 @@ def main():
     print(f"📊 در انتظار روی سایت: {remaining_text}")
     if any(without_source.values()):
         print(f"⚠️ در همین بازه، این آیتم‌ها لینک یوتیوب قابل استخراج نداشتند: {without_source_text}")
+        for row in without_items[:10]:
+            print(
+                f"   ↪️ {row.get('type')} #{row.get('id')} «{row.get('title')}» "
+                f"— video_url: {row.get('video_url') or '—'}"
+            )
+        print("   💡 اگر آدرس بالا یوتیوب است، همان را بفرست تا الگوی تشخیص اضافه شود.")
 
     if not pending:
         print("🎉 هیچ آیتمی با ftp2_video_url خالی و منبع یوتیوب پیدا نشد.")
@@ -233,7 +250,7 @@ def main():
                     skipped += 1
                     continue
 
-                public_url = downloader.upload_to_ftp(downloaded, folder_name=FOLDER)
+                public_url = downloader.upload_to_ftp(downloaded, folder_name=FOLDER, force=FORCE)
                 if not public_url:
                     print("   ⚠️ آپلود روی FTP جدید ناموفق بود.")
                     summary.append(f"- ❌ آپلود ناموفق: ({item_type} #{item_id}) {title}")

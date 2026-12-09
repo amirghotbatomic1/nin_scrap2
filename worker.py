@@ -296,7 +296,7 @@ def upload_to_hamrahi(file_path, folder_name="Videos"):
         print(f"❌ خطای غیرمنتظره در ارتباط با آپلودر همراهی: {e}")
         return None
 
-def upload_to_ftp(file_path, folder_name="Videos"):
+def upload_to_ftp(file_path, folder_name="Videos", force=False):
     """Upload downloaded video to the download host over FTP using ftp_uploader.py"""
     current_dir = os.path.dirname(os.path.abspath(__file__))
     uploader_script = os.path.join(current_dir, "ftp_uploader.py")
@@ -315,6 +315,9 @@ def upload_to_ftp(file_path, folder_name="Videos"):
             "--file", file_path,
             "--folder", folder_name
         ]
+        if force:
+            cmd.append("--force")
+
         proc = subprocess.run(cmd, capture_output=True, text=True)
 
         if proc.returncode != 0:
