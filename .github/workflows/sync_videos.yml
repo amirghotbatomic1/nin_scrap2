@@ -1,8 +1,8 @@
 name: YouTube Video Sync Worker
 
 on:
-  schedule:
-    - cron: '0 * * * *'
+  # اجرای ساعتی به sync_videos_ftp.yml منتقل شد (آپلود روی هاست دانلود).
+  # این ورک‌فلو فقط برای اجرای دستی مسیر قدیمی ابر همراهی مانده است.
   workflow_dispatch:
 
 jobs:

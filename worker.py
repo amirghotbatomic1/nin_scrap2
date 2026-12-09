@@ -14,6 +14,13 @@ SITE_URL = os.environ.get("SITE_URL", "").rstrip("/")
 SYNC_API_TOKEN = os.environ.get("SYNC_API_TOKEN", "")
 YOUTUBE_COOKIES_DATA = os.environ.get("YOUTUBE_COOKIES", "")
 ABREHAMRAHI_REFRESH_TOKEN = os.environ.get("ABREHAMRAHI_REFRESH_TOKEN", "")
+FTP_HOST = os.environ.get("FTP_HOST", "").strip()
+
+# آپلودر: ftp (هاست دانلود) یا abrehamrahi (ابر همراهی)
+UPLOAD_DRIVER = os.environ.get("UPLOAD_DRIVER", "").strip().lower()
+if not UPLOAD_DRIVER:
+    # اگر اطلاعات هاست دانلود تنظیم شده باشد، خودکار روی FTP آپلود می‌شود
+    UPLOAD_DRIVER = "ftp" if FTP_HOST else "abrehamrahi"
 
 def get_pending_videos():
     url = f"{SITE_URL}/api/v1/sync/pending-videos"
@@ -143,6 +150,50 @@ def upload_to_hamrahi(file_path, folder_name="Videos"):
         print(f"❌ خطای غیرمنتظره در ارتباط با آپلودر همراهی: {e}")
         return None
 
+def upload_to_ftp(file_path, folder_name="Videos"):
+    """Upload downloaded video to the download host over FTP using ftp_uploader.py"""
+    current_dir = os.path.dirname(os.path.abspath(__file__))
+    uploader_script = os.path.join(current_dir, "ftp_uploader.py")
+
+    if not os.path.exists(uploader_script):
+        print(f"❌ خطا: اسکریپت آپلود FTP یافت نشد: {uploader_script}")
+        return None
+
+    file_size_mb = os.path.getsize(file_path) / (1024 * 1024)
+    print(f"☁️ در حال آپلود ویدیو ({file_size_mb:.2f} MB) در پوشه {folder_name} هاست دانلود...")
+
+    try:
+        cmd = [
+            sys.executable,
+            uploader_script,
+            "--file", file_path,
+            "--folder", folder_name
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+
+        if proc.returncode != 0:
+            print(f"❌ خطای آپلود FTP (exit {proc.returncode}):\n{proc.stderr or proc.stdout}")
+            return None
+
+        # Find public link from uploader output
+        match = re.search(r"Public Link:\s*(https?://[^\s\n]+)", proc.stdout)
+        if match:
+            public_url = match.group(1).strip()
+            print(f"🔗 لینک مستقیم هاست دانلود دریافت شد: {public_url}")
+            return public_url
+
+        print(f"⚠️ آپلود انجام شد اما لینک پابلیک استخراج نشد. خروجی:\n{proc.stdout}")
+        return None
+    except Exception as e:
+        print(f"❌ خطای غیرمنتظره در ارتباط با آپلودر FTP: {e}")
+        return None
+
+def upload_video(file_path, folder_name="Videos"):
+    """آپلود ویدیو به مقصد انتخاب‌شده (هاست دانلود یا ابر همراهی)"""
+    if UPLOAD_DRIVER == "ftp":
+        return upload_to_ftp(file_path, folder_name)
+    return upload_to_hamrahi(file_path, folder_name)
+
 def save_video_link_to_site(item_type, item_id, public_url):
     """Send public URL to website API to update database"""
     url = f"{SITE_URL}/api/v1/sync/save-video-url"
@@ -173,10 +224,14 @@ def save_video_link_to_site(item_type, item_id, public_url):
 def main():
     print("========================================")
     print("🎮 YouTube to AbreHamrahi Sync Worker")
+    print(f"☁️ مقصد آپلود: {'هاست دانلود (FTP)' if UPLOAD_DRIVER == 'ftp' else 'ابر همراهی'}")
     print("========================================")
 
-    # بررسی توکن ابر همراهی
-    if not ABREHAMRAHI_REFRESH_TOKEN:
+    # بررسی تنظیمات مقصد آپلود
+    if UPLOAD_DRIVER == "ftp":
+        if not FTP_HOST:
+            print("⚠️ هشدار: FTP_HOST تنظیم نشده است. آن را در متغیرهای گیت‌هاب (Variables) قرار دهید.")
+    elif not ABREHAMRAHI_REFRESH_TOKEN:
         print("⚠️ هشدار: متغیر ABREHAMRAHI_REFRESH_TOKEN تنظیم نشده است. لطفاً آن را در گیت‌هاب Secrets قرار دهید.")
 
     # تعیین مسیر کوکی
@@ -223,13 +278,13 @@ def main():
                 # ۱. دانلود ویدیو با استفاده از کوکی
                 downloaded_file = download_video(yt_url, temp_dir, cookie_path)
                 
-                # ۲. آپلود در ابر همراهی و ثبت لینک در سایت
+                # ۲. آپلود در مقصد (هاست دانلود یا ابر همراهی) و ثبت لینک در سایت
                 if downloaded_file and os.path.exists(downloaded_file):
-                    public_url = upload_to_hamrahi(downloaded_file, folder_name="Videos")
+                    public_url = upload_video(downloaded_file, folder_name="Videos")
                     if public_url:
                         save_video_link_to_site(item_type, item_id, public_url)
                     else:
-                        print("⚠️ آپلود در ابر همراهی ناموفق بود.")
+                        print("⚠️ آپلود ویدیو ناموفق بود.")
 
                     # پاک کردن فایل موقت پس از آپلود
                     if os.path.exists(downloaded_file):
