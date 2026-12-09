@@ -54,17 +54,14 @@ jobs:
 
     # هر دو نام‌گذاری پشتیبانی می‌شود: اول FTP2_*، بعد نام‌های ساده
     env:
-      SITE_URL: ${{ vars.SITE_URL || secrets.SITE_URL }}
-      SYNC_API_TOKEN: ${{ secrets.SYNC_API_TOKEN || vars.SYNC_API_TOKEN }}
-      YOUTUBE_COOKIES: ${{ secrets.YOUTUBE_COOKIES }}
-      UPLOAD_DRIVER: ftp
-      FTP_HOST: ${{ vars.FTP_HOST || secrets.FTP_HOST }}
-      FTP_PORT: ${{ vars.FTP_PORT || secrets.FTP_PORT }}
-      FTP_USER: ${{ vars.FTP_USER || secrets.FTP_USER }}
-      FTP_PASSWORD: ${{ secrets.FTP_PASSWORD || vars.FTP_PASSWORD }}
-      FTP_BASE_PATH: ${{ vars.FTP_BASE_PATH || secrets.FTP_BASE_PATH }}
-      FTP_SECURE: ${{ vars.FTP_SECURE || secrets.FTP_SECURE }}
-      DOWNLOAD_BASE_URL: ${{ vars.DOWNLOAD_BASE_URL || secrets.DOWNLOAD_BASE_URL }}
+      FTP_HOST: ${{ vars.FTP2_HOST || secrets.FTP2_HOST || vars.FTP_HOST || secrets.FTP_HOST }}
+      FTP_PORT: ${{ vars.FTP2_PORT || secrets.FTP2_PORT || vars.FTP_PORT || secrets.FTP_PORT }}
+      FTP_USER: ${{ vars.FTP2_USER || secrets.FTP2_USER || vars.FTP_USER || secrets.FTP_USER }}
+      FTP_PASSWORD: ${{ secrets.FTP2_PASSWORD || vars.FTP2_PASSWORD || secrets.FTP_PASSWORD || vars.FTP_PASSWORD }}
+      FTP_BASE_PATH: ${{ vars.FTP2_BASE_PATH || secrets.FTP2_BASE_PATH || vars.FTP_BASE_PATH || secrets.FTP_BASE_PATH }}
+      FTP_SECURE: ${{ vars.FTP2_SECURE || secrets.FTP2_SECURE || vars.FTP_SECURE || secrets.FTP_SECURE }}
+      DOWNLOAD_BASE_URL: ${{ vars.DOWNLOAD2_BASE_URL || secrets.DOWNLOAD2_BASE_URL || vars.DOWNLOAD_BASE_URL || secrets.DOWNLOAD_BASE_URL }}
+      SITE_URL: ${{ vars.SITE_URL || secrets.SITE_URL || vars.APP_URL || secrets.APP_URL }}
       SYNC_API_TOKEN: ${{ secrets.SYNC_API_TOKEN || vars.SYNC_API_TOKEN }}
       YOUTUBE_COOKIES: ${{ secrets.YOUTUBE_COOKIES }}
       LIMIT: ${{ github.event.inputs.limit || '15' }}
@@ -106,21 +103,7 @@ jobs:
           echo "مخزن اجرا: $GITHUB_REPOSITORY"
 
           echo ""
-          echo "نام‌های موجود در Variables این مخزن:"
-          cat > /tmp/vars.json <<'JSON'
-          ${{ toJSON(vars) }}
-          JSON
-          jq -r 'keys[]' /tmp/vars.json 2>/dev/null | sort | sed 's/^/  - /' || echo "  (هیچ)"
-
-          echo ""
-          echo "نام‌های موجود در Secrets این مخزن:"
-          cat > /tmp/secrets.json <<'JSON'
-          ${{ toJSON(secrets) }}
-          JSON
-          jq -r 'keys[]' /tmp/secrets.json 2>/dev/null | sort | sed 's/^/  - /' || echo "  (هیچ)"
-
-          echo ""
-          echo "مقادیر استفاده‌شده در این اجرا:"
+          echo "مقادیر استفاده‌شده در این اجرا (FTP2_* یا نام‌های ساده):"
           for name in FTP_HOST FTP_PORT FTP_USER FTP_PASSWORD FTP_BASE_PATH FTP_SECURE DOWNLOAD_BASE_URL; do
             if [ -n "${!name}" ]; then
               case "$name" in
