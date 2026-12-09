@@ -16,6 +16,12 @@ YOUTUBE_COOKIES_DATA = os.environ.get("YOUTUBE_COOKIES", "")
 ABREHAMRAHI_REFRESH_TOKEN = os.environ.get("ABREHAMRAHI_REFRESH_TOKEN", "")
 FTP_HOST = os.environ.get("FTP_HOST", "").strip()
 
+# سقف حجم ویدیو (مگابایت): بزرگ‌تر از این، قبل از دانلود رد می‌شود (0 = بدون سقف)
+try:
+    MAX_SIZE_MB = float(os.environ.get("MAX_SIZE_MB") or 150)
+except ValueError:
+    MAX_SIZE_MB = 150.0
+
 # آپلودر: ftp (هاست دانلود) یا abrehamrahi (ابر همراهی)
 UPLOAD_DRIVER = os.environ.get("UPLOAD_DRIVER", "").strip().lower()
 if not UPLOAD_DRIVER:
@@ -41,7 +47,60 @@ def get_pending_videos():
         print(f"❌ خطا در اتصال به سایت: {e}")
         return []
 
-def download_video(url, output_dir, cookie_path=None):
+class VideoTooLargeError(Exception):
+    """ویدیو از سقف حجم تعیین‌شده بزرگ‌تر است (بدون دانلود رد می‌شود)"""
+
+
+def expected_size_bytes(info_dict):
+    """حجم تقریبی فایل نهایی (جمع فرمت‌های انتخابی) به بایت
+
+    اول از filesize / filesize_approx خود یوتیوب، و اگر نبود از مدت ویدیو × بیت‌ریت
+    تخمین زده می‌شود تا ویدیوهای بزرگ پیش از شروع دانلود رد شوند.
+    """
+    formats = info_dict.get('requested_formats') or []
+    entries = formats or [info_dict]
+    duration = info_dict.get('duration')
+
+    total = 0
+    for fmt in entries:
+        size = fmt.get('filesize') or fmt.get('filesize_approx')
+        if not size:
+            bitrate = fmt.get('tbr') or fmt.get('vbr') or fmt.get('abr')
+            seconds = fmt.get('duration') or duration
+            if bitrate and seconds:
+                size = float(bitrate) * 1000 / 8 * float(seconds)
+        if not size:
+            return None
+        total += size
+
+    return total or None
+
+
+class YtdlLogger:
+    """پیام‌های yt-dlp را چاپ می‌کند و قطع شدن دانلود به‌خاطر حجم را ثبت می‌کند"""
+
+    def __init__(self, state):
+        self.state = state
+
+    def _write(self, message):
+        if 'larger than max-filesize' in message:
+            self.state['size_blocked'] = True
+        print(message)
+
+    def debug(self, message):
+        self._write(message)
+
+    def info(self, message):
+        self._write(message)
+
+    def warning(self, message):
+        self._write(f"⚠️ {message}")
+
+    def error(self, message):
+        self._write(f"❌ {message}")
+
+
+def download_video(url, output_dir, cookie_path=None, max_size_mb=None):
     os.makedirs(output_dir, exist_ok=True)
     
     # تبدیل لینک به فرمت استاندارد watch
@@ -69,14 +128,49 @@ def download_video(url, output_dir, cookie_path=None):
         'age_limit': 99,
     }
 
+    # سقف حجم: قبل از دانلود (و اگر حجم از هدر سرور معلوم شد، همان اول) رد می‌شود
+    state = {}
+    if max_size_mb and max_size_mb > 0:
+        max_bytes = int(max_size_mb * 1024 * 1024)
+
+        def _size_guard(info_dict, incomplete=False):
+            if incomplete:
+                return None
+            size = expected_size_bytes(info_dict)
+            if size and size > max_bytes:
+                state['too_large'] = size
+                return (
+                    f"حجم ویدیو {size / 1048576:.1f} مگ بیشتر از سقف "
+                    f"{max_size_mb:g} مگ است؛ دانلود نشد."
+                )
+            return None
+
+        ydl_opts['max_filesize'] = max_bytes
+        ydl_opts['match_filter'] = _size_guard
+
+    ydl_opts['logger'] = YtdlLogger(state)
+
     # در صورت وجود فایل کوکی اختصاصی
     if cookie_path and os.path.exists(cookie_path):
         print(f"🍪 استفاده از فایل کوکی: {cookie_path}")
         ydl_opts['cookiefile'] = cookie_path
 
+    def _too_large_error():
+        size = state.get('too_large')
+        if size:
+            message = f"حجم ویدیو {size / 1048576:.1f} مگ بیشتر از سقف {max_size_mb:g} مگ است؛ دانلود نشد."
+        else:
+            message = f"حجم ویدیو بیشتر از سقف {max_size_mb:g} مگ است؛ دانلود نشد."
+        return VideoTooLargeError(message)
+
     def _attempt_download(opts):
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(target_url, download=True)
+
+            # اگر به‌خاطر حجم رد شد، هیچ فایلی ساخته نمی‌شود
+            if state.get('too_large') or state.get('size_blocked'):
+                raise _too_large_error()
+
             video_id = info.get('id')
             title = info.get('title')
             requested_downloads = info.get('requested_downloads') or []
@@ -86,6 +180,10 @@ def download_video(url, output_dir, cookie_path=None):
                 ext = info.get('ext', 'mp4')
                 file_path = mp4_path if os.path.exists(mp4_path) else os.path.join(output_dir, f"{video_id}.{ext}")
 
+            if not os.path.exists(file_path):
+                print("⚠️ فایلی ساخته نشد (دانلود انجام نشد).")
+                return None
+
             print(f"\n✅ دانلود با موفقیت کامل شد!")
             print(f"📌 عنوان: {title}")
             print(f"📁 مسیر ذخیره: {file_path}")
@@ -93,14 +191,21 @@ def download_video(url, output_dir, cookie_path=None):
 
     try:
         return _attempt_download(ydl_opts)
+    except VideoTooLargeError as e:
+        print(f"⏭️ {e}")
+        raise
     except Exception as e:
         print(f"❌ خطا در دانلود ویدیو: {e}")
+        if state.get('too_large') or state.get('size_blocked'):
+            raise _too_large_error()
         # در صورت خطای 403 یا مشکل کوکی، یک بار بدون کوکی تلاش مجدد شود
         if 'cookiefile' in ydl_opts:
             print("🔄 تلاش مجدد بدون کوکی (احتمال منقضی شدن YOUTUBE_COOKIES)...")
             fallback_opts = {k: v for k, v in ydl_opts.items() if k != 'cookiefile'}
             try:
                 return _attempt_download(fallback_opts)
+            except VideoTooLargeError:
+                raise
             except Exception as fallback_err:
                 print(f"❌ تلاش مجدد بدون کوکی نیز ناموفق بود: {fallback_err}")
                 print("💡 لطفاً مقدار YOUTUBE_COOKIES را در GitHub Secrets با کوکی جدید (از پنجره Incognito) به‌روزرسانی کنید.")

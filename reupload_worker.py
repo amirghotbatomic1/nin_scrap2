@@ -192,7 +192,9 @@ def main():
                 continue
 
             try:
-                downloaded = downloader.download_video(youtube_url, temp_dir, cookie_path)
+                downloaded = downloader.download_video(
+                    youtube_url, temp_dir, cookie_path, max_size_mb=MAX_SIZE_MB
+                )
                 if not downloaded or not os.path.exists(downloaded):
                     print("   ⚠️ دانلود ناموفق بود؛ آیتم رد شد.")
                     summary.append(f"- ❌ دانلود ناموفق: ({item_type} #{item_id}) {title}")
@@ -234,6 +236,15 @@ def main():
 
                 if os.path.exists(downloaded):
                     os.remove(downloaded)
+            except downloader.VideoTooLargeError as exc:
+                # حجم ویدیو از سقف بیشتر است: قبل از دانلود رد می‌شود و آیتم روی سایت «رد شده» ثبت می‌شود
+                print(f"   ⏭️ {exc}")
+                marked = skip_ftp2(item_type, item_id, str(exc))
+                summary.append(
+                    f"- ⏭️ حجم بیش از {MAX_SIZE_MB:g} مگ: ({item_type} #{item_id}) {title}"
+                    + ("" if marked else " — ثبت «رد شده» ناموفق")
+                )
+                skipped += 1
             except Exception as exc:
                 print(f"   ❌ خطا در پردازش: {exc}")
                 summary.append(f"- ❌ خطا: ({item_type} #{item_id}) {title} — {exc}")
