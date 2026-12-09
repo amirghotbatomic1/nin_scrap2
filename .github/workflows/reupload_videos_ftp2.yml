@@ -1,0 +1,152 @@
+name: 🎬 Re-download Article Videos → New FTP (FTP2)
+
+# همه ویدیوهای مقالات را از نو از یوتیوب دانلود می‌کند، روی FTP جدید (FTP2) آپلود می‌کند
+# و لینک را در ستون ftp2_video_url ثبت می‌کند. لینک‌های قبلی (video_url / local_video_path)
+# و متن پست‌ها دست نمی‌خورند. ترتیب کار: از جدیدترین مقاله به قدیمی‌تر.
+#
+# متغیرها/سکرت‌های لازم در همان مخزنی که این اکشن از آن اجرا می‌شود:
+#   FTP2_HOST, FTP2_PORT, FTP2_USER, FTP2_BASE_PATH, FTP2_SECURE, DOWNLOAD2_BASE_URL (Variables)
+#   FTP2_PASSWORD (Secret) — و همان SITE_URL / SYNC_API_TOKEN / YOUTUBE_COOKIES قبلی
+
+on:
+  schedule:
+    - cron: '0 */2 * * *'
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: 'تعداد ویدیو در همین اجرا'
+        required: false
+        default: '15'
+        type: string
+      type:
+        description: 'کدام آیتم‌ها'
+        required: false
+        default: all
+        type: choice
+        options:
+          - all
+          - posts
+      folder:
+        description: 'پوشه مقصد روی FTP جدید'
+        required: false
+        default: Videos
+        type: string
+      dry_run:
+        description: 'فقط لیست را نشان بده (بدون دانلود و آپلود)'
+        required: false
+        default: false
+        type: boolean
+      force:
+        description: 'آپلود مجدد حتی اگر فایل از قبل روی هاست باشد'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: ftp2-video-reupload
+  cancel-in-progress: false
+
+jobs:
+  reupload-videos-ftp2:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+
+    steps:
+      - name: 📥 Checkout Code
+        uses: actions/checkout@v4
+
+      - name: 🐍 Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: 🟢 Install Deno (JavaScript Runtime for YouTube Solver)
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: 🎞️ Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: 📦 Install Dependencies
+        run: |
+          if [ -d "scripts/youtube-downloader" ]; then
+            cd scripts/youtube-downloader
+          fi
+          python -m pip install --upgrade pip
+          pip install --upgrade -r requirements.txt
+
+      - name: 🔍 Verify New FTP (FTP2) Settings
+        env:
+          FOLDER: ${{ github.event.inputs.folder || 'Videos' }}
+          FTP_HOST: ${{ vars.FTP2_HOST || secrets.FTP2_HOST }}
+          FTP_PORT: ${{ vars.FTP2_PORT || secrets.FTP2_PORT }}
+          FTP_USER: ${{ vars.FTP2_USER || secrets.FTP2_USER }}
+          FTP_PASSWORD: ${{ secrets.FTP2_PASSWORD || vars.FTP2_PASSWORD }}
+          FTP_BASE_PATH: ${{ vars.FTP2_BASE_PATH || secrets.FTP2_BASE_PATH }}
+          FTP_SECURE: ${{ vars.FTP2_SECURE || secrets.FTP2_SECURE }}
+          DOWNLOAD_BASE_URL: ${{ vars.DOWNLOAD2_BASE_URL || secrets.DOWNLOAD2_BASE_URL }}
+        run: |
+          echo "مخزن اجرا: $GITHUB_REPOSITORY"
+          echo "متغیرهای FTP جدید (Variables یا Secrets همین مخزن):"
+          for name in FTP_HOST FTP_PORT FTP_USER FTP_PASSWORD FTP_BASE_PATH FTP_SECURE DOWNLOAD_BASE_URL; do
+            if [ -n "${!name}" ]; then
+              echo "  ✅ $name"
+            else
+              echo "  ❌ $name (خالی)"
+            fi
+          done
+
+          if [ -z "$FTP_HOST" ] || [ -z "$FTP_USER" ] || [ -z "$FTP_PASSWORD" ] || [ -z "$DOWNLOAD_BASE_URL" ]; then
+            echo ""
+            echo "❌ یکی از چهار مقدار لازم خالی است: FTP2_HOST / FTP2_USER / FTP2_PASSWORD / DOWNLOAD2_BASE_URL"
+            echo "   مسیر: Settings → Secrets and variables → Actions"
+            exit 1
+          fi
+
+          echo "هاست مقصد: $FTP_HOST"
+          echo "آدرس عمومی: $DOWNLOAD_BASE_URL"
+          if [ -d "scripts/youtube-downloader" ]; then
+            cd scripts/youtube-downloader
+          fi
+          python ftp_uploader.py --check --folder "$FOLDER"
+
+      - name: 🚀 Run FTP2 Re-upload Worker
+        env:
+          SITE_URL: ${{ vars.SITE_URL || secrets.SITE_URL }}
+          SYNC_API_TOKEN: ${{ secrets.SYNC_API_TOKEN || vars.SYNC_API_TOKEN }}
+          YOUTUBE_COOKIES: ${{ secrets.YOUTUBE_COOKIES }}
+          LIMIT: ${{ github.event.inputs.limit || '15' }}
+          TYPE: ${{ github.event.inputs.type || 'all' }}
+          FOLDER: ${{ github.event.inputs.folder || 'Videos' }}
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+          FORCE: ${{ github.event.inputs.force || 'false' }}
+          FTP_HOST: ${{ vars.FTP2_HOST || secrets.FTP2_HOST }}
+          FTP_PORT: ${{ vars.FTP2_PORT || secrets.FTP2_PORT }}
+          FTP_USER: ${{ vars.FTP2_USER || secrets.FTP2_USER }}
+          FTP_PASSWORD: ${{ secrets.FTP2_PASSWORD || vars.FTP2_PASSWORD }}
+          FTP_BASE_PATH: ${{ vars.FTP2_BASE_PATH || secrets.FTP2_BASE_PATH }}
+          FTP_SECURE: ${{ vars.FTP2_SECURE || secrets.FTP2_SECURE }}
+          DOWNLOAD_BASE_URL: ${{ vars.DOWNLOAD2_BASE_URL || secrets.DOWNLOAD2_BASE_URL }}
+        run: |
+          if [ -d "scripts/youtube-downloader" ]; then
+            cd scripts/youtube-downloader
+          fi
+          python reupload_worker.py
+
+      - name: 📋 Display Summary
+        if: always()
+        run: |
+          echo "### 🎬 دانلود مجدد ویدیوهای مقالات روی FTP جدید" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          for path in "ftp2_summary.md" "scripts/youtube-downloader/ftp2_summary.md"; do
+            if [ -f "$path" ]; then
+              cat "$path" >> $GITHUB_STEP_SUMMARY
+              break
+            fi
+          done
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "لینک‌ها فقط در ستون \`ftp2_video_url\` ثبت شده‌اند؛ ستون‌های قبلی و متن پست‌ها تغییر نکرده‌اند." >> $GITHUB_STEP_SUMMARY
