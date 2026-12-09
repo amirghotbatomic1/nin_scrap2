@@ -3,6 +3,8 @@ name: 🎬 Re-download Article Videos → New FTP (FTP2)
 # همه ویدیوهای مقالات را از نو از یوتیوب دانلود می‌کند، روی FTP جدید (FTP2) آپلود می‌کند
 # و لینک را در ستون ftp2_video_url ثبت می‌کند. لینک‌های قبلی (video_url / local_video_path)
 # و متن پست‌ها دست نمی‌خورند. ترتیب کار: از جدیدترین مقاله به قدیمی‌تر.
+# ویدیوهای بزرگ‌تر از MAX_SIZE_MB (پیش‌فرض 150 مگابایت) آپلود نمی‌شوند و روی سایت
+# «رد شده» علامت می‌خورند تا از لیست در انتظار بیرون بروند.
 #
 # نام‌های پذیرفته‌شده برای تنظیمات FTP جدید (هر کدام موجود باشد استفاده می‌شود):
 #   FTP2_HOST / FTP2_USER / FTP2_PASSWORD / FTP2_PORT / FTP2_BASE_PATH / FTP2_SECURE
@@ -18,6 +20,11 @@ on:
         description: 'تعداد ویدیو در همین اجرا'
         required: false
         default: '15'
+        type: string
+      max_size_mb:
+        description: 'سقف حجم ویدیو (مگابایت)؛ بزرگ‌ترها آپلود نمی‌شوند'
+        required: false
+        default: '150'
         type: string
       type:
         description: 'کدام آیتم‌ها'
@@ -39,6 +46,11 @@ on:
         type: boolean
       force:
         description: 'آپلود مجدد حتی اگر فایل از قبل روی هاست باشد'
+        required: false
+        default: false
+        type: boolean
+      include_skipped:
+        description: 'آیتم‌های «رد شده» (مثلاً بزرگ‌تر از سقف حجم) هم دوباره بررسی شوند'
         required: false
         default: false
         type: boolean
@@ -65,10 +77,12 @@ jobs:
       SYNC_API_TOKEN: ${{ secrets.SYNC_API_TOKEN || vars.SYNC_API_TOKEN }}
       YOUTUBE_COOKIES: ${{ secrets.YOUTUBE_COOKIES }}
       LIMIT: ${{ github.event.inputs.limit || '15' }}
+      MAX_SIZE_MB: ${{ github.event.inputs.max_size_mb || '150' }}
       TYPE: ${{ github.event.inputs.type || 'all' }}
       FOLDER: ${{ github.event.inputs.folder || 'Videos' }}
       DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
       FORCE: ${{ github.event.inputs.force || 'false' }}
+      INCLUDE_SKIPPED: ${{ github.event.inputs.include_skipped || 'false' }}
 
     steps:
       - name: 📥 Checkout Code

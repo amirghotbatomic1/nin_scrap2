@@ -2,6 +2,7 @@
 
 لینک‌های قبلی (video_url / local_video_path / local_trailer_url) و متن پست‌ها دست نمی‌خورند؛
 فقط ستون ftp2_video_url پر می‌شود. ترتیب کار از جدیدترین به قدیمی‌تر است.
+ویدیوهای بزرگ‌تر از MAX_SIZE_MB روی سایت «رد شده» علامت می‌خورند تا دیگر در لیست نیایند.
 
 متغیرهای محیطی:
     SITE_URL            آدرس سایت
@@ -12,6 +13,8 @@
     LIMIT               تعداد آیتم در این اجرا (پیش‌فرض 15)
     TYPE                all یا posts
     FOLDER              پوشه مقصد روی FTP جدید (پیش‌فرض Videos)
+    MAX_SIZE_MB         سقف حجم ویدیو؛ بزرگ‌تر از این رد می‌شود و آپلود نمی‌شود (پیش‌فرض 150)
+    INCLUDE_SKIPPED     true برای اینکه آیتم‌های «رد شده» هم دوباره در لیست بیایند
     DRY_RUN             true برای فقط نمایش لیست
     FORCE               true برای دانلود/آپلود مجدد بدون توجه به فایل موجود
 """
@@ -36,8 +39,15 @@ LIMIT = max(1, int(os.environ.get("LIMIT") or 15))
 TYPE = (os.environ.get("TYPE") or "all").strip().lower()
 FOLDER = (os.environ.get("FOLDER") or "Videos").strip() or "Videos"
 
+# ویدیوهای بزرگ‌تر از این حجم آپلود نمی‌شوند و رد می‌شوند (0 یعنی بدون سقف)
+try:
+    MAX_SIZE_MB = float(os.environ.get("MAX_SIZE_MB") or 150)
+except ValueError:
+    MAX_SIZE_MB = 150.0
+
 DRY_RUN = (os.environ.get("DRY_RUN") or "").strip().lower() in ("1", "true", "yes", "on")
 FORCE = (os.environ.get("FORCE") or "").strip().lower() in ("1", "true", "yes", "on")
+INCLUDE_SKIPPED = (os.environ.get("INCLUDE_SKIPPED") or "").strip().lower() in ("1", "true", "yes", "on")
 
 SUMMARY_FILE = os.path.join(
     os.environ.get("GITHUB_WORKSPACE") or os.path.dirname(os.path.abspath(__file__)),
@@ -54,7 +64,7 @@ def headers():
 
 def get_pending():
     url = f"{SITE_URL}/api/v1/sync/pending-ftp2-videos"
-    params = {"limit": LIMIT, "type": TYPE}
+    params = {"limit": LIMIT, "type": TYPE, "include_skipped": "1" if INCLUDE_SKIPPED else "0"}
     print(f"📡 دریافت لیست از: {url} (limit={LIMIT}, type={TYPE})")
 
     res = requests.get(url, headers=headers(), params=params, timeout=30)
@@ -64,6 +74,25 @@ def get_pending():
 
     data = res.json()
     return data.get("data", []), data.get("remaining", {}) or {}
+
+
+def skip_ftp2(item_type, item_id, reason):
+    """آیتم را روی سایت «رد شده» علامت می‌زند تا از لیست در انتظار بیرون برود"""
+    url = f"{SITE_URL}/api/v1/sync/skip-ftp2-video"
+    payload = {"type": item_type, "id": item_id, "reason": reason}
+
+    try:
+        res = requests.post(url, headers={**headers(), "Content-Type": "application/json"}, json=payload, timeout=30)
+    except Exception as exc:
+        print(f"   ⚠️ ثبت «رد شده» ناموفق بود: {exc}")
+        return False
+
+    if res.status_code == 200:
+        print("   🚫 روی سایت «رد شده» علامت خورد و از لیست بیرون رفت.")
+        return True
+
+    print(f"   ⚠️ ثبت «رد شده» ناموفق بود ({res.status_code}): {res.text}")
+    return False
 
 
 def save_ftp2_url(item_type, item_id, public_url):
@@ -109,6 +138,7 @@ def main():
     print("========================================")
     print("🎬 دانلود مجدد ویدیوها → FTP جدید (FTP2)")
     print("========================================")
+    print(f"📏 سقف حجم ویدیو: {MAX_SIZE_MB:g} مگابایت")
 
     if not SITE_URL:
         print("❌ متغیر SITE_URL تنظیم نشده است.")
@@ -128,6 +158,7 @@ def main():
         "### 🎬 دانلود مجدد ویدیوها روی FTP جدید",
         f"- **زمان اجرا:** {time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime())} UTC",
         f"- **حالت:** {'DRY-RUN' if DRY_RUN else 'اجرای واقعی'} — پوشه `{FOLDER}`",
+        f"- **سقف حجم:** {MAX_SIZE_MB:g} مگابایت (بزرگ‌ترها رد می‌شوند)",
         f"- **باقی‌مانده:** {remaining_text}",
     ]
 
@@ -166,6 +197,28 @@ def main():
                     print("   ⚠️ دانلود ناموفق بود؛ آیتم رد شد.")
                     summary.append(f"- ❌ دانلود ناموفق: ({item_type} #{item_id}) {title}")
                     failed += 1
+                    continue
+
+                size_mb = os.path.getsize(downloaded) / (1024 * 1024)
+                if MAX_SIZE_MB > 0 and size_mb > MAX_SIZE_MB:
+                    print(
+                        f"   ⏭️ حجم ویدیو {size_mb:.1f} مگ است "
+                        f"(سقف {MAX_SIZE_MB:g} مگ)؛ آپلود نشد و رد شد."
+                    )
+                    os.remove(downloaded)
+
+                    # روی سایت «رد شده» ثبت می‌شود تا دیگر در لیست در انتظار نیاید
+                    marked = skip_ftp2(
+                        item_type,
+                        item_id,
+                        f"حجم ویدیو {size_mb:.1f} مگ بیشتر از سقف {MAX_SIZE_MB:g} مگ بود",
+                    )
+                    summary.append(
+                        f"- ⏭️ حجم بیش از {MAX_SIZE_MB:g} مگ ({size_mb:.1f} مگ): "
+                        f"({item_type} #{item_id}) {title}"
+                        + ("" if marked else " — ثبت «رد شده» ناموفق")
+                    )
+                    skipped += 1
                     continue
 
                 public_url = downloader.upload_to_ftp(downloaded, folder_name=FOLDER)
