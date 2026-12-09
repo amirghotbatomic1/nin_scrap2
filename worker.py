@@ -100,6 +100,37 @@ class YtdlLogger:
         self._write(f"❌ {message}")
 
 
+def probe_size_or_fail(target_url, ydl_opts, max_size_mb):
+    """حجم ویدیو را از متادیتا می‌خواند؛ اگر از سقف بیشتر بود، پیش از دانلود رد می‌شود
+
+    یوتی‌تی‌دی‌ال‌پی حجم فرمت‌های انتخابی را می‌دهد (مثل ۲۹ گیگ)، و همان اول
+    کار جلوی دانلود گرفته می‌شود تا وقت و پهنای باند تلف نشود.
+    """
+    max_bytes = int(max_size_mb * 1024 * 1024)
+    probe_opts = {
+        key: value for key, value in ydl_opts.items()
+        if key not in ('max_filesize', 'match_filter', 'logger')
+    }
+    probe_opts['quiet'] = True
+    probe_opts['no_warnings'] = True
+
+    with yt_dlp.YoutubeDL(probe_opts) as ydl:
+        info = ydl.extract_info(target_url, download=False)
+
+    size = expected_size_bytes(info or {})
+    if not size:
+        print("❓ حجم ویدیو از متادیتا معلوم نشد؛ هنگام دانلود بررسی می‌شود.")
+        return None
+
+    if size > max_bytes:
+        raise VideoTooLargeError(
+            f"حجم ویدیو {size / 1048576:.1f} مگ بیشتر از سقف {max_size_mb:g} مگ است؛ دانلود نشد."
+        )
+
+    print(f"📏 حجم تقریبی ویدیو: {size / 1048576:.1f} مگ (سقف {max_size_mb:g} مگ)")
+    return size
+
+
 def download_video(url, output_dir, cookie_path=None, max_size_mb=None):
     os.makedirs(output_dir, exist_ok=True)
     
@@ -154,6 +185,16 @@ def download_video(url, output_dir, cookie_path=None, max_size_mb=None):
     if cookie_path and os.path.exists(cookie_path):
         print(f"🍪 استفاده از فایل کوکی: {cookie_path}")
         ydl_opts['cookiefile'] = cookie_path
+
+    # بررسی حجم از متادیتا، پیش از شروع دانلود
+    if max_size_mb and max_size_mb > 0:
+        try:
+            probe_size_or_fail(target_url, ydl_opts, max_size_mb)
+        except VideoTooLargeError as exc:
+            print(f"⏭️ {exc}")
+            raise
+        except Exception as exc:
+            print(f"⚠️ خواندن حجم ویدیو ناموفق بود ({exc})؛ دانلود با محدودیت حجم ادامه می‌یابد.")
 
     def _too_large_error():
         size = state.get('too_large')
@@ -330,6 +371,7 @@ def main():
     print("========================================")
     print("🎮 YouTube to AbreHamrahi Sync Worker")
     print(f"☁️ مقصد آپلود: {'هاست دانلود (FTP)' if UPLOAD_DRIVER == 'ftp' else 'ابر همراهی'}")
+    print(f"📏 سقف حجم ویدیو: {MAX_SIZE_MB:g} مگابایت (بزرگ‌ترها دانلود نمی‌شوند)")
     print("========================================")
 
     # بررسی تنظیمات مقصد آپلود
@@ -380,8 +422,10 @@ def main():
             print(f"\n[{idx}/{len(pending_list)}] پردازش: {title} (ID: {item_id}, Type: {item_type})")
             
             try:
-                # ۱. دانلود ویدیو با استفاده از کوکی
-                downloaded_file = download_video(yt_url, temp_dir, cookie_path)
+                # ۱. دانلود ویدیو با استفاده از کوکی (سقف حجم پیش از دانلود بررسی می‌شود)
+                downloaded_file = download_video(
+                    yt_url, temp_dir, cookie_path, max_size_mb=MAX_SIZE_MB
+                )
                 
                 # ۲. آپلود در مقصد (هاست دانلود یا ابر همراهی) و ثبت لینک در سایت
                 if downloaded_file and os.path.exists(downloaded_file):
@@ -396,6 +440,8 @@ def main():
                         os.remove(downloaded_file)
                 else:
                     print("⚠️ دانلود ویدیو ناموفق بود.")
+            except VideoTooLargeError as e:
+                print(f"⏭️ {e} — رفتن به ویدیوی بعدی.")
             except Exception as e:
                 print(f"❌ خطا در پردازش ویدیو {yt_url}: {e}")
 

@@ -77,6 +77,7 @@ jobs:
           SITE_URL: ${{ vars.SITE_URL || secrets.SITE_URL }}
           SYNC_API_TOKEN: ${{ secrets.SYNC_API_TOKEN || vars.SYNC_API_TOKEN }}
           YOUTUBE_COOKIES: ${{ secrets.YOUTUBE_COOKIES }}
+          MAX_SIZE_MB: ${{ vars.MAX_SIZE_MB || secrets.MAX_SIZE_MB || '150' }}
           UPLOAD_DRIVER: ftp
           FTP_HOST: ${{ vars.FTP_HOST || secrets.FTP_HOST }}
           FTP_PORT: ${{ vars.FTP_PORT || secrets.FTP_PORT }}

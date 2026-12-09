@@ -70,10 +70,14 @@ def get_pending():
     res = requests.get(url, headers=headers(), params=params, timeout=30)
     if res.status_code != 200:
         print(f"❌ خطای سرور ({res.status_code}): {res.text}")
-        return None, {}
+        return None, {}, {}
 
     data = res.json()
-    return data.get("data", []), data.get("remaining", {}) or {}
+    return (
+        data.get("data", []),
+        data.get("remaining", {}) or {},
+        data.get("without_youtube_source", {}) or {},
+    )
 
 
 def skip_ftp2(item_type, item_id, reason):
@@ -148,11 +152,12 @@ def main():
         print("❌ متغیر FTP_HOST (از سکرت FTP2_HOST) تنظیم نشده است.")
         return 1
 
-    pending, remaining = get_pending()
+    pending, remaining, without_source = get_pending()
     if pending is None:
         return 1
 
     remaining_text = ", ".join(f"{key}: {value}" for key, value in remaining.items() if value) or "—"
+    without_source_text = ", ".join(f"{key}: {value}" for key, value in without_source.items() if value) or "—"
 
     summary = [
         "### 🎬 دانلود مجدد ویدیوها روی FTP جدید",
@@ -160,7 +165,12 @@ def main():
         f"- **حالت:** {'DRY-RUN' if DRY_RUN else 'اجرای واقعی'} — پوشه `{FOLDER}`",
         f"- **سقف حجم:** {MAX_SIZE_MB:g} مگابایت (بزرگ‌ترها رد می‌شوند)",
         f"- **باقی‌مانده:** {remaining_text}",
+        f"- **بدون لینک یوتیوب در همین اجرا:** {without_source_text}",
     ]
+
+    print(f"📊 در انتظار روی سایت: {remaining_text}")
+    if any(without_source.values()):
+        print(f"⚠️ در همین بازه، این آیتم‌ها لینک یوتیوب قابل استخراج نداشتند: {without_source_text}")
 
     if not pending:
         print("🎉 هیچ آیتمی با ftp2_video_url خالی و منبع یوتیوب پیدا نشد.")

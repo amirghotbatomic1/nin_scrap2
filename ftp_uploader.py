@@ -131,7 +131,7 @@ def public_url(cfg: dict, folder: str, name: str) -> str:
     return f"{cfg['public_base']}/{encoded}"
 
 
-def upload_once(cfg: dict, local_path: str, folder: str, name: str) -> int:
+def upload_once(cfg: dict, local_path: str, folder: str, name: str, force: bool = False) -> int:
     """یک بار تلاش برای آپلود؛ اگر بخشی از فایل قبلا رفته باشد از همان‌جا ادامه می‌دهد"""
     size = os.path.getsize(local_path)
     ftp = connect(cfg)
@@ -139,7 +139,9 @@ def upload_once(cfg: dict, local_path: str, folder: str, name: str) -> int:
     try:
         ensure_dir(ftp, remote_dir(cfg, folder))
 
-        existing = remote_size(ftp, name) or 0
+        existing = 0 if force else (remote_size(ftp, name) or 0)
+        if force:
+            print(f"⚡ آپلود مجدد (force): فایل موجود روی هاست بازنویسی می‌شود: {name}")
         if existing == size:
             print(f"ℹ️ فایل با همین حجم از قبل روی هاست هست؛ آپلود لازم نیست: {name}")
             return size
@@ -190,7 +192,7 @@ def upload_once(cfg: dict, local_path: str, folder: str, name: str) -> int:
                 pass
 
 
-def upload_file(local_path: str, folder: str = "Videos", custom_name: str = None) -> dict:
+def upload_file(local_path: str, folder: str = "Videos", custom_name: str = None, force: bool = False) -> dict:
     if not os.path.isfile(local_path):
         raise UploadError(f"فایل محلی پیدا نشد: {local_path}")
 
@@ -205,7 +207,7 @@ def upload_file(local_path: str, folder: str = "Videos", custom_name: str = None
                 f"☁️ آپلود {name} ({size / 1048576:.2f} MB) به {cfg['host']} "
                 f"در پوشه {folder} — تلاش {attempt}/{MAX_ATTEMPTS}"
             )
-            upload_once(cfg, local_path, folder, name)
+            upload_once(cfg, local_path, folder, name, force=force)
             link = public_url(cfg, folder, name)
             print(f"✅ آپلود کامل شد: {link}")
             return {"name": name, "size": size, "public_url": link, "folder": folder}
@@ -240,6 +242,7 @@ def main() -> int:
     parser.add_argument("--folder", default="Videos", help="پوشه مقصد روی هاست (پیش‌فرض Videos)")
     parser.add_argument("--name", default=None, help="نام فایل روی هاست (پیش‌فرض نام فایل محلی)")
     parser.add_argument("--check", action="store_true", help="فقط اتصال و مسیر مقصد را بررسی کن")
+    parser.add_argument("--force", action="store_true", help="آپلود مجدد حتی اگر فایل با همین حجم روی هاست باشد")
     args = parser.parse_args()
 
     try:
@@ -250,7 +253,7 @@ def main() -> int:
             print("❌ خطا: مسیر فایل داده نشده است. از --file استفاده کن.")
             return 1
 
-        result = upload_file(args.file, args.folder, args.name)
+        result = upload_file(args.file, args.folder, args.name, force=args.force)
     except Exception as exc:
         print(f"❌ خطا: {exc}")
         return 1

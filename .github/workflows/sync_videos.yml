@@ -46,5 +46,6 @@ jobs:
           SYNC_API_TOKEN: ${{ secrets.SYNC_API_TOKEN }}
           ABREHAMRAHI_REFRESH_TOKEN: ${{ secrets.ABREHAMRAHI_REFRESH_TOKEN }}
           YOUTUBE_COOKIES: ${{ secrets.YOUTUBE_COOKIES }}
+          MAX_SIZE_MB: ${{ vars.MAX_SIZE_MB || secrets.MAX_SIZE_MB || '150' }}
         run: |
           python worker.py
