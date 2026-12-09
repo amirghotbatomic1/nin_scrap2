@@ -36,25 +36,31 @@ class UploadError(Exception):
     pass
 
 
+def _clean(value) -> str:
+    """فاصله و کوتیشن اضافه‌ای که هنگام کپی کردن می‌آید را پاک می‌کند"""
+    return (value or "").strip().strip("'\"").strip()
+
+
 def load_config() -> dict:
-    host = (os.environ.get("FTP_HOST") or "").strip()
+    # مقادیر گاهی با فاصله یا کوتیشن کپی می‌شوند؛ همان‌جا تمیز می‌شوند
+    host = _clean(os.environ.get("FTP_HOST"))
     if not host:
         raise UploadError("FTP_HOST تنظیم نشده است (GitHub Variables).")
 
-    user = (os.environ.get("FTP_USER") or "").strip()
+    user = _clean(os.environ.get("FTP_USER"))
     if not user:
         raise UploadError("FTP_USER تنظیم نشده است (GitHub Variables).")
 
-    password = os.environ.get("FTP_PASSWORD") or ""
+    password = _clean(os.environ.get("FTP_PASSWORD"))
     if not password:
         raise UploadError("FTP_PASSWORD تنظیم نشده است (GitHub Secrets).")
 
-    public_base = (os.environ.get("DOWNLOAD_BASE_URL") or "").strip().rstrip("/")
+    public_base = _clean(os.environ.get("DOWNLOAD_BASE_URL")).rstrip("/")
     if not public_base:
         raise UploadError("DOWNLOAD_BASE_URL تنظیم نشده است؛ همان آدرس عمومی ریشه آپلود است.")
 
     try:
-        port = int((os.environ.get("FTP_PORT") or "21").strip() or 21)
+        port = int(_clean(os.environ.get("FTP_PORT")) or 21)
     except ValueError:
         raise UploadError("FTP_PORT باید عدد باشد.")
 
