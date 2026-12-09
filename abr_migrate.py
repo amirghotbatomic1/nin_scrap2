@@ -89,10 +89,24 @@ class Token:
             data=body, method="POST",
             headers={"Content-Type": "application/json", "User-Agent": UA},
         )
-        with urllib.request.urlopen(req, timeout=60) as r:
-            data = json.loads(r.read())
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                data = json.loads(r.read())
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "replace")[:300]
+            if exc.code == 401:
+                raise SystemExit(
+                    "❌ توکن refresh ابر همراهی معتبر نیست (HTTP 401).\n"
+                    f"   پاسخ سرور: {detail}\n"
+                    "   یعنی مقدار Secret به نام ABREHAMRAHI_REFRESH_TOKEN قدیمی یا بلاک شده است.\n"
+                    "   توکن تازه بگیر (خروجی گرفتن مجدد از حساب ابر همراهی) و مقدار Secret را "
+                    "در Settings → Secrets and variables → Actions به‌روز کن."
+                )
+            raise SystemExit(f"❌ خطا در گرفتن توکن ابر همراهی (HTTP {exc.code}): {detail}")
+        except Exception as exc:                      # noqa: BLE001
+            raise SystemExit(f"❌ دسترسی به {ABR_HOST} ممکن نشد: {exc}")
         if not data.get("access"):
-            raise RuntimeError(f"token refresh returned no access token: {data}")
+            raise SystemExit(f"❌ پاسخ رفرش توکن، access ندارد: {data}")
         self.access = data["access"]
         self.obtained = time.time()
         self.refreshes += 1
