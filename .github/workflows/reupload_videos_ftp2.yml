@@ -4,9 +4,10 @@ name: 🎬 Re-download Article Videos → New FTP (FTP2)
 # و لینک را در ستون ftp2_video_url ثبت می‌کند. لینک‌های قبلی (video_url / local_video_path)
 # و متن پست‌ها دست نمی‌خورند. ترتیب کار: از جدیدترین مقاله به قدیمی‌تر.
 #
-# متغیرها/سکرت‌های لازم در همان مخزنی که این اکشن از آن اجرا می‌شود:
-#   FTP2_HOST, FTP2_PORT, FTP2_USER, FTP2_BASE_PATH, FTP2_SECURE, DOWNLOAD2_BASE_URL (Variables)
-#   FTP2_PASSWORD (Secret) — و همان SITE_URL / SYNC_API_TOKEN / YOUTUBE_COOKIES قبلی
+# نام‌های پذیرفته‌شده برای تنظیمات FTP جدید (هر کدام موجود باشد استفاده می‌شود):
+#   FTP2_HOST / FTP2_USER / FTP2_PASSWORD / FTP2_PORT / FTP2_BASE_PATH / FTP2_SECURE
+#   DOWNLOAD2_BASE_URL   — یا —   FTP_HOST / FTP_USER / FTP_PASSWORD / ... / DOWNLOAD_BASE_URL
+# هر کدام می‌تواند Variable یا Secret باشد. SITE_URL / SYNC_API_TOKEN / YOUTUBE_COOKIES هم لازم است.
 
 on:
   schedule:
@@ -51,6 +52,24 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 300
 
+    # هر دو نام‌گذاری پشتیبانی می‌شود: اول FTP2_*، بعد نام‌های ساده
+    env:
+      FTP_HOST: ${{ vars.FTP2_HOST || secrets.FTP2_HOST || vars.FTP_HOST || secrets.FTP_HOST }}
+      FTP_PORT: ${{ vars.FTP2_PORT || secrets.FTP2_PORT || vars.FTP_PORT || secrets.FTP_PORT }}
+      FTP_USER: ${{ vars.FTP2_USER || secrets.FTP2_USER || vars.FTP_USER || secrets.FTP_USER }}
+      FTP_PASSWORD: ${{ secrets.FTP2_PASSWORD || vars.FTP2_PASSWORD || secrets.FTP_PASSWORD || vars.FTP_PASSWORD }}
+      FTP_BASE_PATH: ${{ vars.FTP2_BASE_PATH || secrets.FTP2_BASE_PATH || vars.FTP_BASE_PATH || secrets.FTP_BASE_PATH }}
+      FTP_SECURE: ${{ vars.FTP2_SECURE || secrets.FTP2_SECURE || vars.FTP_SECURE || secrets.FTP_SECURE }}
+      DOWNLOAD_BASE_URL: ${{ vars.DOWNLOAD2_BASE_URL || secrets.DOWNLOAD2_BASE_URL || vars.DOWNLOAD_BASE_URL || secrets.DOWNLOAD_BASE_URL }}
+      SITE_URL: ${{ vars.SITE_URL || secrets.SITE_URL || vars.APP_URL || secrets.APP_URL }}
+      SYNC_API_TOKEN: ${{ secrets.SYNC_API_TOKEN || vars.SYNC_API_TOKEN }}
+      YOUTUBE_COOKIES: ${{ secrets.YOUTUBE_COOKIES }}
+      LIMIT: ${{ github.event.inputs.limit || '15' }}
+      TYPE: ${{ github.event.inputs.type || 'all' }}
+      FOLDER: ${{ github.event.inputs.folder || 'Videos' }}
+      DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+      FORCE: ${{ github.event.inputs.force || 'false' }}
+
     steps:
       - name: 📥 Checkout Code
         uses: actions/checkout@v4
@@ -80,21 +99,31 @@ jobs:
           pip install --upgrade -r requirements.txt
 
       - name: 🔍 Verify New FTP (FTP2) Settings
-        env:
-          FOLDER: ${{ github.event.inputs.folder || 'Videos' }}
-          FTP_HOST: ${{ vars.FTP2_HOST || secrets.FTP2_HOST }}
-          FTP_PORT: ${{ vars.FTP2_PORT || secrets.FTP2_PORT }}
-          FTP_USER: ${{ vars.FTP2_USER || secrets.FTP2_USER }}
-          FTP_PASSWORD: ${{ secrets.FTP2_PASSWORD || vars.FTP2_PASSWORD }}
-          FTP_BASE_PATH: ${{ vars.FTP2_BASE_PATH || secrets.FTP2_BASE_PATH }}
-          FTP_SECURE: ${{ vars.FTP2_SECURE || secrets.FTP2_SECURE }}
-          DOWNLOAD_BASE_URL: ${{ vars.DOWNLOAD2_BASE_URL || secrets.DOWNLOAD2_BASE_URL }}
         run: |
           echo "مخزن اجرا: $GITHUB_REPOSITORY"
-          echo "متغیرهای FTP جدید (Variables یا Secrets همین مخزن):"
+
+          echo ""
+          echo "نام‌های موجود در Variables این مخزن:"
+          cat > /tmp/vars.json <<'JSON'
+          ${{ toJSON(vars) }}
+          JSON
+          jq -r 'keys[]' /tmp/vars.json 2>/dev/null | sort | sed 's/^/  - /' || echo "  (هیچ)"
+
+          echo ""
+          echo "نام‌های موجود در Secrets این مخزن:"
+          cat > /tmp/secrets.json <<'JSON'
+          ${{ toJSON(secrets) }}
+          JSON
+          jq -r 'keys[]' /tmp/secrets.json 2>/dev/null | sort | sed 's/^/  - /' || echo "  (هیچ)"
+
+          echo ""
+          echo "مقادیر استفاده‌شده در این اجرا:"
           for name in FTP_HOST FTP_PORT FTP_USER FTP_PASSWORD FTP_BASE_PATH FTP_SECURE DOWNLOAD_BASE_URL; do
             if [ -n "${!name}" ]; then
-              echo "  ✅ $name"
+              case "$name" in
+                FTP_PASSWORD) echo "  ✅ $name (مخفی)" ;;
+                *) echo "  ✅ $name = ${!name}" ;;
+              esac
             else
               echo "  ❌ $name (خالی)"
             fi
@@ -102,11 +131,16 @@ jobs:
 
           if [ -z "$FTP_HOST" ] || [ -z "$FTP_USER" ] || [ -z "$FTP_PASSWORD" ] || [ -z "$DOWNLOAD_BASE_URL" ]; then
             echo ""
-            echo "❌ یکی از چهار مقدار لازم خالی است: FTP2_HOST / FTP2_USER / FTP2_PASSWORD / DOWNLOAD2_BASE_URL"
-            echo "   مسیر: Settings → Secrets and variables → Actions"
+            echo "❌ تنظیمات FTP جدید پیدا نشد."
+            echo "   یکی از این دو نام‌گذاری را بسازید (Settings → Secrets and variables → Actions):"
+            echo "     FTP2_HOST, FTP2_USER, FTP2_PASSWORD, DOWNLOAD2_BASE_URL"
+            echo "   یا همان نام‌های قبلی:"
+            echo "     FTP_HOST, FTP_USER, FTP_PASSWORD, DOWNLOAD_BASE_URL"
+            echo "   Variables برای هاست/یوزر/مسیر/آدرس، Secrets برای رمز — Repository نه Environment."
             exit 1
           fi
 
+          echo ""
           echo "هاست مقصد: $FTP_HOST"
           echo "آدرس عمومی: $DOWNLOAD_BASE_URL"
           if [ -d "scripts/youtube-downloader" ]; then
@@ -115,22 +149,6 @@ jobs:
           python ftp_uploader.py --check --folder "$FOLDER"
 
       - name: 🚀 Run FTP2 Re-upload Worker
-        env:
-          SITE_URL: ${{ vars.SITE_URL || secrets.SITE_URL }}
-          SYNC_API_TOKEN: ${{ secrets.SYNC_API_TOKEN || vars.SYNC_API_TOKEN }}
-          YOUTUBE_COOKIES: ${{ secrets.YOUTUBE_COOKIES }}
-          LIMIT: ${{ github.event.inputs.limit || '15' }}
-          TYPE: ${{ github.event.inputs.type || 'all' }}
-          FOLDER: ${{ github.event.inputs.folder || 'Videos' }}
-          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
-          FORCE: ${{ github.event.inputs.force || 'false' }}
-          FTP_HOST: ${{ vars.FTP2_HOST || secrets.FTP2_HOST }}
-          FTP_PORT: ${{ vars.FTP2_PORT || secrets.FTP2_PORT }}
-          FTP_USER: ${{ vars.FTP2_USER || secrets.FTP2_USER }}
-          FTP_PASSWORD: ${{ secrets.FTP2_PASSWORD || vars.FTP2_PASSWORD }}
-          FTP_BASE_PATH: ${{ vars.FTP2_BASE_PATH || secrets.FTP2_BASE_PATH }}
-          FTP_SECURE: ${{ vars.FTP2_SECURE || secrets.FTP2_SECURE }}
-          DOWNLOAD_BASE_URL: ${{ vars.DOWNLOAD2_BASE_URL || secrets.DOWNLOAD2_BASE_URL }}
         run: |
           if [ -d "scripts/youtube-downloader" ]; then
             cd scripts/youtube-downloader
