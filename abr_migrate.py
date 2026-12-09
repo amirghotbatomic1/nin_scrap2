@@ -55,11 +55,69 @@ def _clean(value) -> str:
     return (value or "").strip().strip("'\"").strip()
 
 
+def normalize_jwt(value: str) -> str:
+    """توکن JWT را از خرابی‌های رایج کپی/پیست نجات می‌دهد.
+
+    ۱) اگر کل پاسخ JSON حساب (شامل access و refresh) پیست شده باشد،
+       مقدار refresh از داخل آن بیرون کشیده می‌شود.
+    ۲) اگر توکن در چند خط پیست شده باشد، بین سه بخش آن \\n یا فاصله می‌افتد.
+       JWT فقط از حروف base64url و دو نقطه تشکیل شده، پس هر فاصله یا خط
+       جدیدی قطعاً اضافی است و حذف آن توکن را ترمیم می‌کند.
+    """
+    raw = _clean(value)
+    if not raw:
+        return ""
+
+    # حالت رایج: کاربر کل JSON پاسخ لاگین را کپی کرده است
+    if raw.lstrip().startswith("{"):
+        try:
+            data = json.loads(raw)
+            for key in ("refresh", "refresh_token"):
+                if isinstance(data.get(key), str):
+                    return "".join(data[key].split())
+        except Exception:                            # noqa: BLE001
+            pass
+        # JSON ناقص/شکسته: با regex آخرین رشته شبیه JWT را بردار
+        import re
+        found = re.findall(r"eyJ[\w-]*\.[\w-]*\.[\w-]*", raw)
+        if found:
+            return max(found, key=len)
+
+    # هر فاصله، تب یا خط جدید داخل توکن حذف می‌شود
+    return "".join(raw.split())
+
+
+def jwt_problems(token: str):
+    """بررسی ظاهری توکن قبل از تماس با سرور؛ فهرست ایرادها را برمی‌گرداند"""
+    problems = []
+    if not token:
+        return ["توکن خالی است"]
+    parts = token.split(".")
+    if len(parts) != 3:
+        problems.append(f"توکن باید ۳ بخش داشته باشد (با دو نقطه جدا)، ولی {len(parts)} بخش دارد")
+    if any(c in token for c in " \t\r\n"):
+        problems.append("داخل توکن فاصله یا خط جدید وجود دارد")
+    if token.count('"') or token.count("'"):
+        problems.append("توکن کوتیشن دارد")
+    return problems
+
+
 def abr_token() -> str:
     """توکن refresh ابر همراهی از Secret گیت‌هاب"""
-    raw = _clean(os.environ.get("ABREHAMRAHI_REFRESH_TOKEN") or os.environ.get("ABR_REFRESH_TOKEN"))
+    raw = normalize_jwt(os.environ.get("ABREHAMRAHI_REFRESH_TOKEN") or os.environ.get("ABR_REFRESH_TOKEN"))
     if not raw:
-        raise SystemExit("❌ ABREHAMRAHI_REFRESH_TOKEN تنظیم نشده است (Settings → Secrets → Actions)")
+        raise SystemExit(
+            "❌ ABREHAMRAHI_REFRESH_TOKEN تنظیم نشده است.\n"
+            "   Settings → Secrets and variables → Actions → Repository secrets"
+        )
+    problems = jwt_problems(raw)
+    if problems:
+        raise SystemExit(
+            "❌ مقدار ABREHAMRAHI_REFRESH_TOKEN سالم نیست:\n"
+            + "".join(f"   • {p}\n" for p in problems)
+            + f"   طول فعلی: {len(raw)} کاراکتر (توکن سالم حدود ۳۰۰ تا ۴۰۰ کاراکتر است)\n"
+            "   دوباره کپی کن؛ مطمئن شو کامل و یک‌خطی است."
+        )
     return raw
 
 
@@ -95,13 +153,7 @@ class Token:
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace")[:300]
             if exc.code == 401:
-                raise SystemExit(
-                    "❌ توکن refresh ابر همراهی معتبر نیست (HTTP 401).\n"
-                    f"   پاسخ سرور: {detail}\n"
-                    "   یعنی مقدار Secret به نام ABREHAMRAHI_REFRESH_TOKEN قدیمی یا بلاک شده است.\n"
-                    "   توکن تازه بگیر (خروجی گرفتن مجدد از حساب ابر همراهی) و مقدار Secret را "
-                    "در Settings → Secrets and variables → Actions به‌روز کن."
-                )
+                raise SystemExit(explain_401(detail, self.refresh_token))
             raise SystemExit(f"❌ خطا در گرفتن توکن ابر همراهی (HTTP {exc.code}): {detail}")
         except Exception as exc:                      # noqa: BLE001
             raise SystemExit(f"❌ دسترسی به {ABR_HOST} ممکن نشد: {exc}")
@@ -110,6 +162,56 @@ class Token:
         self.access = data["access"]
         self.obtained = time.time()
         self.refreshes += 1
+
+
+def jwt_claims(token: str):
+    """payload توکن را بدون اعتبارسنجی امضا می‌خواند (فقط برای عیب‌یابی)"""
+    try:
+        import base64
+        part = token.split(".")[1]
+        part += "=" * (-len(part) % 4)
+        return json.loads(base64.urlsafe_b64decode(part))
+    except Exception:                                # noqa: BLE001
+        return {}
+
+
+def explain_401(detail: str, token: str) -> str:
+    """پیام ۴۰۱ سرور را به کار قابل‌انجام ترجمه می‌کند.
+
+    سرور ابر همراهی برای هر حالت پیام متفاوتی می‌دهد و هر کدام درمان
+    متفاوتی دارد؛ اینجا فقط پیام خام را ترجمه می‌کنیم.
+    """
+    claims = jwt_claims(token)
+    kind = claims.get("token_type", "?")
+    head = f"❌ توکن ابر همراهی رد شد (HTTP 401): {detail}\n"
+
+    if "blacklisted" in detail:
+        return head + (
+            "   معنی: این توکن باطل شده است — معمولاً چون بعد از گرفتن آن،\n"
+            "   دوباره در حساب ابر همراهی لاگین کرده‌ای.\n"
+            "   درمان: توکن تازه بگیر و Secret را به‌روز کن."
+        )
+    if "wrong type" in detail:
+        return head + (
+            f"   معنی: توکنی که گذاشته‌ای از نوع «{kind}» است، ولی اینجا توکن «refresh» لازم است.\n"
+            "   درمان: مقدار access را نگذار؛ مقدار refresh را در Secret بگذار."
+        )
+    if "expired" in detail:
+        return head + (
+            "   معنی: توکن منقضی شده است.\n"
+            "   درمان: توکن تازه بگیر و Secret را به‌روز کن."
+        )
+    if "invalid" in detail:
+        return head + (
+            "   معنی: توکن ناقص یا دست‌کاری‌شده است (نه بلاک‌شده).\n"
+            f"   طول توکنی که رسیده: {len(token)} کاراکتر — توکن سالم حدود ۳۰۰ تا ۴۰۰ است.\n"
+            "   درمان: مقدار Secret را کامل و یک‌خطی دوباره کپی کن؛\n"
+            "   مطمئن شو اول و آخرش بریده نشده و وسطش خط جدید نیفتاده."
+        )
+    return head + (
+        "   درمان: توکن تازه بگیر و Secret را به‌روز کن.\n"
+        "   اگر تکرار شد، با حالت mode=check و لاگ همین مرحله بررسی کن."
+    )
 
 
 # --------------------------------------------------------------------------
@@ -375,6 +477,66 @@ def download(obj_hash, dest, expected, token, budget_deadline):
 
 
 # --------------------------------------------------------------------------
+# diag -- توکن را بدون افشای مقدارش بررسی می‌کند
+# --------------------------------------------------------------------------
+def cmd_diag(args):
+    raw_env = os.environ.get("ABREHAMRAHI_REFRESH_TOKEN") or os.environ.get("ABR_REFRESH_TOKEN") or ""
+    token = normalize_jwt(raw_env)
+
+    print("🔍 بررسی توکن ابر همراهی (مقدار توکن چاپ نمی‌شود)")
+    print(f"   خام از Secret : {len(raw_env)} کاراکتر")
+    print(f"   بعد از پاک‌سازی: {len(token)} کاراکتر")
+
+    if raw_env.strip().lstrip().startswith("{"):
+        print("   ℹ️ به‌جای توکن، کل پاسخ JSON گذاشته شده بود؛ مقدار refresh خودکار استخراج شد.")
+    elif raw_env != token:
+        fixed = []
+        if raw_env.strip() != raw_env:
+            fixed.append("فاصله/خط جدید در ابتدا یا انتها")
+        if raw_env.strip().strip("'\"").strip() != raw_env.strip():
+            fixed.append("کوتیشن")
+        if any(c in raw_env.strip() for c in " \t\r\n"):
+            fixed.append("فاصله یا خط جدید در وسط توکن")
+        print(f"   ⚠️ توکن تمیزکاری شد: {'، '.join(fixed) or 'قالب نامرتب'}")
+
+    problems = jwt_problems(token)
+    if problems:
+        print("\n❌ توکن سالم نیست:")
+        for p in problems:
+            print(f"   • {p}")
+        print(f"\n   هر بخش توکن با «.» جدا می‌شود. توکن سالم سه بخش دارد.")
+        print(f"   طول فعلی {len(token)} است؛ توکن سالم حدود ۳۰۰ تا ۴۰۰ کاراکتر است.")
+        return 1
+
+    claims = jwt_claims(token)
+    print("\n✅ ساختار توکن درست است (۳ بخش، بدون فاصله)")
+    print(f"   نوع توکن : {claims.get('token_type', '?')}  "
+          f"{'(درست)' if claims.get('token_type') == 'refresh' else '(باید refresh باشد!)'}")
+    print(f"   کاربر    : {claims.get('user_id', '?')}")
+    print(f"   jti      : {claims.get('jti', '?')}")
+
+    exp = claims.get("exp")
+    if exp:
+        left = exp - int(time.time())
+        days = left // 86400
+        stamp = time.strftime("%Y-%m-%d", time.gmtime(exp))
+        if left <= 0:
+            print(f"   انقضا    : {stamp} — ❌ منقضی شده")
+        else:
+            print(f"   انقضا    : {stamp} ({days} روز دیگر)")
+
+    print("\n📡 تست واقعی با سرور ...")
+    tok = Token(token)
+    try:
+        tok.get()
+        print("   ✅ سرور توکن را پذیرفت؛ آمادهٔ انتقال هستی.")
+        return 0
+    except SystemExit as exc:
+        print(str(exc))
+        return 1
+
+
+# --------------------------------------------------------------------------
 # check -- قبل از ساعت‌ها اجرا، اعتبار هر دو طرف را در چند ثانیه بررسی می‌کند
 # --------------------------------------------------------------------------
 def ftp_config():
@@ -585,6 +747,9 @@ def main():
 
     c = sub.add_parser("check")
     c.set_defaults(func=cmd_check)
+
+    d = sub.add_parser("diag")
+    d.set_defaults(func=cmd_diag)
 
     args = ap.parse_args()
     sys.exit(args.func(args) or 0)

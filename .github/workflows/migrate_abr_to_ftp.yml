@@ -97,6 +97,13 @@ jobs:
           if [ -d "scripts/youtube-downloader" ]; then
             cd scripts/youtube-downloader
           fi
+
+          # اول سلامت خود توکن بررسی می‌شود تا اگر مقدار Secret خراب باشد
+          # پیام روشن بدهد، نه یک ۴۰۱ مبهم
+          python abr_migrate.py diag
+
+          echo ""
+          echo "──────── بررسی اتصال FTP ────────"
           python abr_migrate.py check
 
       - name: 📋 Summary
