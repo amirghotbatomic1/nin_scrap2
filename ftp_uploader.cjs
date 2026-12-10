@@ -19,9 +19,11 @@
  *   FTP_GAMES_REMOTE_DIR    Folder that holds the ROM files (default public_html/downloads/games)
  *   FTP_GAMES_PUBLIC_URL    Public base URL of that folder (default {SITE_URL}/downloads/games)
  *   FTP_MAX_ATTEMPTS        Upload attempts per file (default 3)
+ *   FTP_CONCURRENCY         Files uploaded at the same time, one connection each (default 3).
+ *                           Up to what the host allows; if it closes extra connections, lower it.
  */
 
-const { spawnSync } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 
@@ -34,6 +36,8 @@ const FTP_GAMES_REMOTE_DIR = (process.env.FTP_GAMES_REMOTE_DIR || 'public_html/d
 const FTP_GAMES_PUBLIC_URL = (process.env.FTP_GAMES_PUBLIC_URL || '').replace(/\/+$/g, '');
 const FTP_SECURE = /^(1|true|yes)$/i.test(process.env.FTP_SECURE || 'false');
 const FTP_MAX_ATTEMPTS = parseInt(process.env.FTP_MAX_ATTEMPTS || '3', 10) || 3;
+// How many files are uploaded at the same time, each over its own FTP connection
+const FTP_CONCURRENCY = Math.max(1, parseInt(process.env.FTP_CONCURRENCY || '3', 10) || 3);
 
 const SITE_URL = (process.env.SITE_URL || process.env.APP_URL || '').replace(/\/+$/g, '');
 
@@ -248,7 +252,7 @@ function findExistingFile(folderPath, candidateNames) {
  * Upload one file to the shared host (folders are created automatically by curl).
  * Returns { name, size, public_url } once the remote size matches the local file.
  */
-function uploadFile(folderPath, filePath, fileName, options = {}) {
+async function uploadFile(folderPath, filePath, fileName, options = {}) {
     assertFtpConfig();
 
     if (!fs.existsSync(filePath)) {
@@ -265,32 +269,14 @@ function uploadFile(folderPath, filePath, fileName, options = {}) {
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         if (attempt > 1) {
             console.log(`    🔄 [FTP] Retry ${attempt}/${maxAttempts} for "${targetName}"...`);
-            execSleep(5000);
+            await sleep(5000);
         }
 
-        const args = [
-            ...curlBaseArgs(),
-            '--ftp-create-dirs',
-            '--progress-bar',
-            '--speed-limit', '4096',
-            '--speed-time', '300',
-            '-T', filePath,
-            ftpUrl(remoteDir, targetName)
-        ];
-
-        // Progress bar and FTP errors go to stderr, which is shown live in the runner log
-        const result = spawnSync('curl', args, {
-            stdio: ['ignore', 'pipe', 'inherit'],
-            encoding: 'utf8'
-        });
-
-        if (result.error) {
-            lastError = result.error;
-            continue;
-        }
-
-        if (result.status !== 0) {
-            lastError = new Error((result.stderr || '').trim() || `curl exited with code ${result.status}`);
+        const startedAt = Date.now();
+        try {
+            await runCurlUpload(filePath, ftpUrl(remoteDir, targetName));
+        } catch (uploadErr) {
+            lastError = uploadErr;
             continue;
         }
 
@@ -308,6 +294,9 @@ function uploadFile(folderPath, filePath, fileName, options = {}) {
             continue;
         }
 
+        const seconds = Math.max(1, (Date.now() - startedAt) / 1000);
+        console.log(`    ✅ Uploaded "${targetName}" (${formatSize(uploadedSize)}) in ${seconds.toFixed(1)}s ~ ${formatSize(uploadedSize / seconds)}/s`);
+
         return {
             name: targetName,
             size: uploadedSize,
@@ -318,8 +307,73 @@ function uploadFile(folderPath, filePath, fileName, options = {}) {
     throw lastError || new Error(`Failed to upload "${targetName}" to the shared host.`);
 }
 
-function execSleep(ms) {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+/**
+ * Upload several files at the same time, each over its own FTP connection.
+ * Plain FTP uploads a single file over a single TCP stream, so the extra speed
+ * comes from sending different parts (or games) in parallel.
+ * Returns { results, failures } with results in the same order as `files`.
+ */
+async function uploadFiles(folderPath, files, options = {}) {
+    assertFtpConfig();
+
+    if (!files || files.length === 0) {
+        return { results: [], failures: [] };
+    }
+
+    const concurrency = Math.max(1, Math.min(options.concurrency || FTP_CONCURRENCY, files.length));
+    const results = new Array(files.length).fill(null);
+    const failures = [];
+    let cursor = 0;
+
+    console.log(`🚚 Uploading ${files.length} file(s) over ${concurrency} parallel FTP connection(s)...`);
+
+    const worker = async () => {
+        while (true) {
+            const index = cursor++;
+            if (index >= files.length) return;
+
+            const file = files[index];
+            const label = file.name || path.basename(file.path);
+
+            try {
+                results[index] = await uploadFile(folderPath, file.path, file.name, options);
+            } catch (err) {
+                console.error(`    ❌ Upload failed for "${label}": ${err.message}`);
+                failures.push({ index, name: label, error: err });
+            }
+        }
+    };
+
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+
+    return { results, failures };
+}
+
+function runCurlUpload(filePath, targetUrl) {
+    return new Promise((resolve, reject) => {
+        const args = [
+            ...curlBaseArgs(),
+            '--ftp-create-dirs',
+            '--speed-limit', '4096',
+            '--speed-time', '300',
+            '-T', filePath,
+            targetUrl
+        ];
+
+        const child = spawn('curl', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+        let stderr = '';
+
+        child.stderr.on('data', chunk => { stderr += chunk.toString(); });
+        child.on('error', reject);
+        child.on('close', code => {
+            if (code === 0) return resolve();
+            reject(new Error(stderr.trim() || `curl exited with code ${code}`));
+        });
+    });
+}
+
+function sleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
 }
 
 module.exports = {
@@ -334,5 +388,6 @@ module.exports = {
     listRemoteNames,
     remoteFileSize,
     findExistingFile,
-    uploadFile
+    uploadFile,
+    uploadFiles
 };

@@ -9,7 +9,8 @@
  * 3. Downloads Base Game, Updates, DLCs via high-speed pipeline (aria2 / stream)
  * 4. Validates downloaded file (rejects HTML/403 error pages)
  * 5. Packages & splits into 2GB password-protected parts (.part1.rar, .part2.rar) if > 2GB
- * 6. Uploads all parts to the shared hosting account over FTP with structured folders (Nintendo_Switch/<Game_Title>/...)
+ * 6. Uploads all parts to the shared hosting account over FTP (several parts at once, one connection each)
+ *    with structured folders (Nintendo_Switch/<Game_Title>/...)
  * 7. Cleans up local files to preserve runner disk space
  * 8. Sends public download links and part metadata back to website API (/api/v1/games/queue/complete)
  */
@@ -37,8 +38,11 @@ const {
     checkFtpConnection,
     remoteDirFor,
     findExistingFile,
-    uploadFile
+    uploadFiles: uploadFilesOverFtp
 } = require('./ftp_uploader.cjs');
+
+// Chunked upload API on the host: used instead of FTP when it is configured
+const hostUploader = require('./host_uploader.cjs');
 
 // Parse CLI flags
 const args = process.argv.slice(2);
@@ -70,6 +74,7 @@ const DIRECT_DLC_URL = params['direct-dlc-url'] || null;
 const SYSTEM_PLATFORM = params['platform'] || params['system-platform'] || process.env.SYSTEM_PLATFORM || 'Nintendo Switch';
 const ZIP_PASSWORD = params['zip-password'] || process.env.ZIP_PASSWORD || '';
 const PART_SIZE_MB = parseInt(params['part-size-mb'] || '2048', 10) || 2048; // 2GB parts for the FTP uploads
+const FTP_CONCURRENCY = Math.max(1, parseInt(params['ftp-concurrency'] || process.env.FTP_CONCURRENCY || '3', 10) || 3); // Parallel FTP connections
 const BATCH_LIMIT = parseInt(params['limit'] || '50', 10) || 50;
 const FORCE_REUPLOAD = params['force-reupload'] === true || params['force'] === true || process.env.FORCE_REUPLOAD === 'true';
 const MAX_RUN_MINUTES = parseInt(params['max-time-minutes'] || process.env.MAX_RUN_MINUTES || '180', 10) || 180; // Soft time limit in minutes
@@ -756,12 +761,22 @@ async function run() {
     console.log('===============================================================');
     console.log('🚀 Nintendo Switch Games Sync & Auto-Uploader Pipeline');
     console.log(`📦 Multi-Part Splitting (RAR): ${PART_SIZE_MB} MB (${(PART_SIZE_MB / 1024).toFixed(2)} GB) parts`);
+    console.log(`🚚 Parallel uploads: ${FTP_CONCURRENCY} connection(s) per file`);
     console.log('===============================================================');
     console.log(`🌐 Target Website API: ${API_BASE_URL}`);
 
-    if (!hasFtpConfig()) {
-        console.error('❌ Error: Missing FTP_HOST / FTP_USER / FTP_PASSWORD environment variables.');
+    if (!hasFtpConfig() && !hostUploader.isEnabled()) {
+        console.error('❌ Error: configure either FTP_HOST/FTP_USER/FTP_PASSWORD or HOST_UPLOAD_URL/HOST_UPLOAD_TOKEN.');
         process.exit(1);
+    }
+
+    const useHostApi = hostUploader.isEnabled();
+    const uploadPartsToHost = useHostApi ? hostUploader.uploadFiles : uploadFilesOverFtp;
+
+    if (useHostApi) {
+        console.log('⚡ Upload backend: chunked PHP API on the host (one file over several connections)');
+    } else {
+        console.log('📡 Upload backend: FTP (one connection per file)');
     }
 
     if (!fs.existsSync(DEST_DIR)) {
@@ -812,15 +827,17 @@ async function run() {
 
     console.log(`✨ Found ${queueItems.length} game(s) to process.\n`);
 
-    // 2. Verify FTP access to the shared hosting account
-    console.log('🔑 Connecting to the shared host over FTP...');
-    try {
-        checkFtpConnection();
-    } catch (ftpErr) {
-        console.error(`❌ Error: ${ftpErr.message}`);
-        process.exit(1);
+    // 2. Verify access to the shared hosting account (FTP is also used to look for files already uploaded)
+    if (hasFtpConfig()) {
+        console.log('🔑 Connecting to the shared host over FTP...');
+        try {
+            checkFtpConnection();
+        } catch (ftpErr) {
+            console.error(`❌ Error: ${ftpErr.message}`);
+            process.exit(1);
+        }
+        console.log('✅ FTP login to the shared host successful!\n');
     }
-    console.log('✅ FTP login to the shared host successful!\n');
 
     for (const item of queueItems) {
         console.log('---------------------------------------------------------------');
@@ -1431,29 +1448,48 @@ async function run() {
                                 try { fs.unlinkSync(validRomPath); } catch { }
                             }
 
-                            // Step C: Upload all parts to the shared host over FTP
-                            for (let pIdx = 0; pIdx < generatedParts.length; pIdx++) {
-                                const part = generatedParts[pIdx];
-                                console.log(`    ☁️ Uploading Part ${part.partNumber}/${part.totalParts}: "${part.name}" (${formatBytes(part.size)})...`);
+                            // Step C: Upload all parts to the shared host (parallel)
+                            const partsPlan = generatedParts.map(part => ({ part, existing: null, result: null }));
 
-                                let partUploadResult = null;
-                                if (!FORCE_REUPLOAD) {
-                                    const existingPart = findExistingFile(targetRemoteFolder, [part.name]);
-                                    if (existingPart && existingPart.size === part.size) {
-                                        partUploadResult = existingPart;
-                                        console.log(`    ⚡ Reusing existing verified part on host: ${part.name}`);
+                            if (!FORCE_REUPLOAD && hasFtpConfig()) {
+                                for (const entry of partsPlan) {
+                                    const existingPart = findExistingFile(targetRemoteFolder, [entry.part.name]);
+                                    if (existingPart && existingPart.size === entry.part.size) {
+                                        entry.existing = existingPart;
+                                        console.log(`    ⚡ Reusing existing verified part on host: ${entry.part.name}`);
                                     }
                                 }
+                            }
 
-                                if (!partUploadResult) {
-                                    partUploadResult = uploadFile(targetRemoteFolder, part.path, part.name);
+                            const pendingParts = partsPlan.filter(entry => !entry.existing);
+                            for (const entry of pendingParts) {
+                                console.log(`    ☁️ Queued Part ${entry.part.partNumber}/${entry.part.totalParts}: "${entry.part.name}" (${formatBytes(entry.part.size)})`);
+                            }
+
+                            if (pendingParts.length > 0) {
+                                const uploadOutcome = await uploadPartsToHost(
+                                    targetRemoteFolder,
+                                    pendingParts.map(entry => ({ path: entry.part.path, name: entry.part.name })),
+                                    { concurrency: FTP_CONCURRENCY }
+                                );
+
+                                if (uploadOutcome.failures.length > 0) {
+                                    throw new Error(`${uploadOutcome.failures.length} of ${pendingParts.length} part(s) failed to upload: ${uploadOutcome.failures.map(f => f.name).join(', ')}`);
                                 }
+
+                                pendingParts.forEach((entry, idx) => { entry.result = uploadOutcome.results[idx]; });
+                            }
+
+                            // Collect the download links in part order
+                            for (const entry of partsPlan) {
+                                const part = entry.part;
+                                const partUploadResult = entry.existing || entry.result;
 
                                 if (!partUploadResult || !partUploadResult.public_url || !partUploadResult.public_url.startsWith('http')) {
                                     throw new Error(`Failed to obtain a valid public download link for part: ${part.name}`);
                                 }
 
-                                console.log(`    🎉 Part ${part.partNumber} Uploaded! Public Link: ${partUploadResult.public_url}`);
+                                console.log(`    🎉 Part ${part.partNumber} Ready! Public Link: ${partUploadResult.public_url}`);
 
                                 let partTitle = baseDisplayTitle;
                                 if (part.totalParts > 1) {
@@ -1478,7 +1514,7 @@ async function run() {
 
                                 // Clean up local part file
                                 if (fs.existsSync(part.path)) {
-                                    fs.unlinkSync(part.path);
+                                    try { fs.unlinkSync(part.path); } catch { }
                                 }
                             }
                             console.log(`    🧹 Cleaned up temporary local part files.`);

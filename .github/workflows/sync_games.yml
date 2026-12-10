@@ -38,6 +38,16 @@ on:
           - 'Nintendo Switch'
           - 'Nintendo Switch 2'
           - 'Homebrew'
+      ftp_concurrency:
+        description: '🚚 تعداد کانکشن همزمان FTP (پیش‌فرض: ۳)'
+        required: false
+        default: '3'
+        type: string
+      part_size_mb:
+        description: '📦 حجم هر پارت به مگابایت (پیش‌فرض: ۲۰۴۸ یعنی ۲ گیگ)'
+        required: false
+        default: '2048'
+        type: string
 
 jobs:
   sync-games:
@@ -84,6 +94,13 @@ jobs:
           FTP_SECURE: ${{ secrets.FTP_SECURE }}
           FTP_GAMES_REMOTE_DIR: ${{ secrets.FTP_GAMES_REMOTE_DIR }}
           FTP_GAMES_PUBLIC_URL: ${{ secrets.FTP_GAMES_PUBLIC_URL }}
+          FTP_CONCURRENCY: ${{ secrets.FTP_CONCURRENCY }}
+          HOST_UPLOAD_URL: ${{ secrets.HOST_UPLOAD_URL }}
+          HOST_UPLOAD_TOKEN: ${{ secrets.HOST_UPLOAD_TOKEN }}
+          HOST_UPLOAD_CHUNK_MB: ${{ secrets.HOST_UPLOAD_CHUNK_MB }}
+          HOST_UPLOAD_CONCURRENCY: ${{ secrets.HOST_UPLOAD_CONCURRENCY }}
+          RAW_FTP_CONCURRENCY: ${{ github.event.inputs.ftp_concurrency }}
+          RAW_PART_SIZE_MB: ${{ github.event.inputs.part_size_mb }}
         run: |
           CMD="node sync_games.cjs"
 
@@ -116,6 +133,14 @@ jobs:
 
           if [ -n "${{ github.event.inputs.platform }}" ]; then
             CMD="$CMD --platform \"${{ github.event.inputs.platform }}\""
+          fi
+
+          if [ -n "$RAW_FTP_CONCURRENCY" ]; then
+            CMD="$CMD --ftp-concurrency \"$RAW_FTP_CONCURRENCY\""
+          fi
+
+          if [ -n "$RAW_PART_SIZE_MB" ]; then
+            CMD="$CMD --part-size-mb \"$RAW_PART_SIZE_MB\""
           fi
 
           echo "🚀 Executing pipeline..."
