@@ -28,12 +28,15 @@
  *                              pre-signed URL (max 7 days).
  *   PARSPACK_PRESIGN_EXPIRES   Pre-signed link lifetime in seconds (max 604800)
  *   PARSPACK_MAX_ATTEMPTS      Upload attempts per file (default 3)
- *   PARSPACK_CONCURRENCY       Files uploaded at the same time (default 8)
+ *   PARSPACK_CONCURRENCY       Parallel chunk uploads (default 8), i.e. how many
+ *                              connections one file is split across
+ *   PARSPACK_CHUNK_MB          Chunk size for the parallel upload (default 5, min 5)
  */
 
 const { spawn, spawnSync } = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 
 function readEnv(name, fallback = '') {
@@ -57,6 +60,9 @@ const PRESIGN_EXPIRES = Math.min(
 );
 const MAX_ATTEMPTS = Math.max(1, parseInt(readEnv('PARSPACK_MAX_ATTEMPTS', '3'), 10) || 3);
 const CONCURRENCY = Math.max(1, parseInt(readEnv('PARSPACK_CONCURRENCY', '8'), 10) || 8);
+// S3 requires every part except the last to be at least 5 MB
+const CHUNK_SIZE = Math.max(5, parseInt(readEnv('PARSPACK_CHUNK_MB', '5'), 10) || 5) * 1024 * 1024;
+const MAX_PARTS = 10000;
 
 const endpointUrl = new URL(ENDPOINT);
 const ENDPOINT_HOST = endpointUrl.host;
@@ -260,7 +266,7 @@ function baseCurlArgs() {
 }
 
 function runCurl(args) {
-    const result = spawnSync('curl', [...baseCurlArgs(), ...args], {
+    const result = spawnSync('curl', [...baseCurlArgs(), '--max-time', '300', ...args], {
         encoding: 'utf8',
         input: curlConfigText(),
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -458,6 +464,187 @@ async function detectPublicRead(key) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Parallel chunked upload (S3 multipart)                              */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Caps how many chunk requests run at the same time across the whole process,
+ * so several files uploading at once still share the same connection budget.
+ */
+class Semaphore {
+    constructor(limit) {
+        this.limit = Math.max(1, limit);
+        this.active = 0;
+        this.queue = [];
+    }
+
+    async run(task) {
+        if (this.active >= this.limit) {
+            await new Promise(resolve => this.queue.push(resolve));
+        }
+        this.active++;
+        try {
+            return await task();
+        } finally {
+            this.active--;
+            const next = this.queue.shift();
+            if (next) next();
+        }
+    }
+}
+
+const uploadSemaphore = new Semaphore(CONCURRENCY);
+
+/**
+ * Change how many chunk connections are used at the same time (used by the speed test).
+ */
+function setConcurrency(limit) {
+    uploadSemaphore.limit = Math.max(1, parseInt(limit, 10) || 1);
+}
+
+/**
+ * Send one part of a multipart upload and return its ETag, which the completion
+ * request needs to stitch the object together.
+ */
+async function uploadPart(key, uploadId, partNumber, chunkPath) {
+    const out = await spawnCurl([
+        '-X', 'PUT',
+        '-T', chunkPath,
+        '-H', 'Content-Type: application/octet-stream',
+        '--speed-limit', '4096',
+        '--speed-time', '300',
+        '-D', '-',
+        '-o', '/dev/null',
+        '-w', '\nHTTPSTATUS:%{http_code}',
+        `${objectUrl(key)}?partNumber=${partNumber}&uploadId=${uriEncode(uploadId)}`
+    ]);
+
+    const statusMatch = out.stdout.match(/HTTPSTATUS:(\d{3})/);
+    const status = statusMatch ? parseInt(statusMatch[1], 10) : 0;
+    if (status < 200 || status >= 300) {
+        throw new Error(`Chunk ${partNumber} rejected with HTTP ${status || 'unknown'}`);
+    }
+
+    // The last ETag header in the dump belongs to the PUT response
+    const etagMatches = out.stdout.match(/^ETag:\s*"?([^"\r\n]+)"?/gim);
+    const etag = etagMatches
+        ? etagMatches[etagMatches.length - 1].replace(/^ETag:\s*/i, '').replace(/"/g, '').trim()
+        : '';
+
+    if (!etag) {
+        throw new Error(`Chunk ${partNumber} uploaded but the server returned no ETag.`);
+    }
+
+    return etag;
+}
+
+/**
+ * Split a file into CHUNK_SIZE chunks and upload them in parallel, exactly like
+ * the AbreHamrahi uploader did: a worker pool, one connection per chunk, then a
+ * single completion request that carries every part ETag.
+ */
+async function uploadInParallelChunks(key, filePath, localSize, label) {
+    const totalParts = Math.ceil(localSize / CHUNK_SIZE);
+
+    if (totalParts > MAX_PARTS) {
+        throw new Error(
+            `"${label}" needs ${totalParts} chunks, above the ${MAX_PARTS} part limit. ` +
+            `Raise PARSPACK_CHUNK_MB (currently ${CHUNK_SIZE / 1024 / 1024} MB) or split the file into smaller parts.`
+        );
+    }
+
+    const initXml = runCurl(['-X', 'POST', `${objectUrl(key)}?uploads`]);
+    const uploadIdMatch = initXml.match(/<UploadId>([\s\S]*?)<\/UploadId>/);
+    if (!uploadIdMatch) {
+        throw new Error(`Could not start a multipart upload for "${label}".`);
+    }
+    const uploadId = decodeXml(uploadIdMatch[1]);
+
+    const workers = Math.max(1, Math.min(uploadSemaphore.limit, totalParts));
+    console.log(`    📦 Split into ${totalParts} chunk(s) of ${formatSize(CHUNK_SIZE)} — uploading with ${workers} parallel connection(s)...`);
+
+    const fd = fs.openSync(filePath, 'r');
+    // Each worker needs its own chunk file: curl streams the file while another
+    // worker would otherwise overwrite it, which corrupts the part and stalls curl.
+    const chunkPaths = [];
+    const completedParts = new Array(totalParts);
+    let nextIndex = 0;
+    let completedCount = 0;
+    let failure = null;
+
+    const worker = async (workerId) => {
+        const chunkPath = path.join(os.tmpdir(), `parspack-chunk-${process.pid}-${Date.now()}-${workerId}.bin`);
+        chunkPaths.push(chunkPath);
+
+        while (true) {
+            if (failure) return;
+            const index = nextIndex++;
+            if (index >= totalParts) return;
+
+            const partNumber = index + 1;
+            const offset = index * CHUNK_SIZE;
+            const bytesToRead = Math.min(CHUNK_SIZE, localSize - offset);
+
+            try {
+                const buffer = Buffer.allocUnsafe(bytesToRead);
+                fs.readSync(fd, buffer, 0, bytesToRead, offset);
+                fs.writeFileSync(chunkPath, buffer);
+
+                const etag = await uploadSemaphore.run(() => uploadPart(key, uploadId, partNumber, chunkPath));
+
+                completedParts[index] = { PartNumber: partNumber, ETag: `"${etag}"` };
+                completedCount++;
+
+                const percent = ((completedCount / totalParts) * 100).toFixed(1);
+                process.stdout.write(`\r    ⏳ ${label}: ${completedCount}/${totalParts} chunks [${percent}%] (${workers} parallel)   `);
+            } catch (err) {
+                failure = err;
+                return;
+            }
+        }
+    };
+
+    try {
+        await Promise.all(Array.from({ length: workers }, (_, index) => worker(index)));
+    } finally {
+        fs.closeSync(fd);
+        for (const chunkPath of chunkPaths) {
+            try { fs.unlinkSync(chunkPath); } catch { }
+        }
+    }
+
+    if (failure) {
+        try {
+            runCurl(['-X', 'DELETE', `${objectUrl(key)}?uploadId=${uriEncode(uploadId)}`]);
+        } catch { }
+        throw failure;
+    }
+
+    process.stdout.write('\n');
+    console.log(`    ✅ All ${totalParts} chunk(s) uploaded in parallel. Finalizing...`);
+
+    const partsXml = completedParts
+        .map(part => `<Part><PartNumber>${part.PartNumber}</PartNumber><ETag>${part.ETag}</ETag></Part>`)
+        .join('');
+
+    const body = `<CompleteMultipartUpload>${partsXml}</CompleteMultipartUpload>`;
+
+    const completeXml = runCurl([
+        '-X', 'POST',
+        '--data-binary', body,
+        '-H', 'Content-Type: application/xml',
+        `${objectUrl(key)}?uploadId=${uriEncode(uploadId)}`
+    ]);
+
+    if (!/<CompleteMultipartUploadResult/.test(completeXml)) {
+        try {
+            runCurl(['-X', 'DELETE', `${objectUrl(key)}?uploadId=${uriEncode(uploadId)}`]);
+        } catch { }
+        throw new Error(`Could not finalize the upload: ${completeXml.slice(0, 300)}`);
+    }
+}
+
+/* ------------------------------------------------------------------ */
 /* Upload                                                              */
 /* ------------------------------------------------------------------ */
 
@@ -489,18 +676,22 @@ async function uploadFile(folderPath, filePath, fileName, options = {}) {
 
         const startedAt = Date.now();
         try {
-            const out = await spawnCurl([
-                '-X', 'PUT',
-                '-T', filePath,
-                '-H', 'Content-Type: application/octet-stream',
-                '--speed-limit', '4096',
-                '--speed-time', '300',
-                '-w', '%{http_code} %{speed_upload}',
-                objectUrl(key)
-            ]);
-            const [status] = String(out.stdout).trim().split(/\s+/);
-            if (!String(status).startsWith('2')) {
-                throw new Error(`Upload rejected with HTTP ${status}.`);
+            if (localSize > CHUNK_SIZE) {
+                await uploadInParallelChunks(key, filePath, localSize, remoteName);
+            } else {
+                const out = await spawnCurl([
+                    '-X', 'PUT',
+                    '-T', filePath,
+                    '-H', 'Content-Type: application/octet-stream',
+                    '--speed-limit', '4096',
+                    '--speed-time', '300',
+                    '-w', '%{http_code} %{speed_upload}',
+                    objectUrl(key)
+                ]);
+                const [status] = String(out.stdout).trim().split(/\s+/);
+                if (!String(status).startsWith('2')) {
+                    throw new Error(`Upload rejected with HTTP ${status}.`);
+                }
             }
         } catch (uploadErr) {
             lastError = uploadErr;
@@ -549,11 +740,11 @@ async function uploadFiles(folderPath, files, options = {}) {
         return { results: [], failures: [] };
     }
 
-    const requested = options.concurrency || CONCURRENCY;
+    const requested = options.concurrency || 1;
     const concurrency = Math.max(1, Math.min(requested, files.length));
     const note = concurrency < requested ? ` (limited to ${concurrency} by the number of files to upload)` : '';
 
-    console.log(`🚚 Uploading ${files.length} file(s) over ${concurrency} parallel S3 connection(s)${note}...`);
+    console.log(`🚚 Uploading ${files.length} file(s), ${uploadSemaphore.limit} connection(s) per file${note}...`);
 
     const results = new Array(files.length).fill(null);
     const failures = [];
@@ -606,6 +797,7 @@ module.exports = {
     findExistingFile,
     uploadFile,
     uploadFiles,
+    setConcurrency,
     deleteObject,
     getUrlMode: () => URL_MODE,
     getPublicReadable: () => publicReadable,

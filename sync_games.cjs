@@ -39,6 +39,7 @@ const {
     checkStorageConnection,
     remoteDirFor,
     findExistingFile,
+    setConcurrency: setUploadConcurrency,
     uploadFiles: uploadFilesToBucket
 } = require('./parspack_uploader.cjs');
 
@@ -75,7 +76,9 @@ const PART_SIZE_MB = parseInt(params['part-size-mb'] || '1024', 10) || 1024; // 
 const UPLOAD_CONCURRENCY = Math.max(1, parseInt(
     params['s3-concurrency'] || params['ftp-concurrency'] || process.env.PARSPACK_CONCURRENCY || process.env.FTP_CONCURRENCY || '8',
     10
-) || 8); // Parallel S3 connections
+) || 8); // Parallel chunk connections per file
+// Apply the CLI flag to the uploader (the module reads PARSPACK_CONCURRENCY at load)
+setUploadConcurrency(UPLOAD_CONCURRENCY);
 const BATCH_LIMIT = parseInt(params['limit'] || '50', 10) || 50;
 const FORCE_REUPLOAD = params['force-reupload'] === true || params['force'] === true || process.env.FORCE_REUPLOAD === 'true';
 const MAX_RUN_MINUTES = parseInt(params['max-time-minutes'] || process.env.MAX_RUN_MINUTES || '180', 10) || 180; // Soft time limit in minutes
@@ -762,7 +765,7 @@ async function run() {
     console.log('===============================================================');
     console.log('🚀 Nintendo Switch Games Sync & Auto-Uploader Pipeline');
     console.log(`📦 Multi-Part Splitting (RAR): ${PART_SIZE_MB} MB (${(PART_SIZE_MB / 1024).toFixed(2)} GB) parts`);
-    console.log(`🚚 Parallel cloud uploads: ${UPLOAD_CONCURRENCY} part(s) at the same time`);
+    console.log(`🚚 Parallel chunk uploads: ${UPLOAD_CONCURRENCY} connection(s) per file`);
     console.log('===============================================================');
     console.log(`🌐 Target Website API: ${API_BASE_URL}`);
 
@@ -1461,10 +1464,12 @@ async function run() {
                             }
 
                             if (pendingParts.length > 0) {
+                                // One file at a time: every connection works on the same file,
+                                // the same way the AbreHamrahi uploader split a file across chunks.
                                 const uploadOutcome = await uploadFilesToBucket(
                                     targetRemoteFolder,
                                     pendingParts.map(entry => ({ path: entry.part.path, name: entry.part.name })),
-                                    { concurrency: UPLOAD_CONCURRENCY }
+                                    { concurrency: 1 }
                                 );
 
                                 if (uploadOutcome.failures.length > 0) {

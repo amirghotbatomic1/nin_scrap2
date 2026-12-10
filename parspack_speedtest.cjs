@@ -24,6 +24,7 @@ const {
     checkStorageConnection,
     formatSize,
     uploadFile,
+    setConcurrency,
     deleteObject,
     objectKeyFor,
     remoteDirFor
@@ -51,26 +52,25 @@ const FOLDER = '_speedtest';
 const REMOTE_DIR = remoteDirFor(FOLDER);
 
 /**
- * Upload `count` copies of the test file at the same time and measure the run.
+ * Upload the same test file with `level` parallel connections (the file is split
+ * into chunks, one connection per chunk) and measure the run.
  */
 async function measure(level, testFile) {
+    const name = `speedtest-${level}-conn.bin`;
+    setConcurrency(level);
+
     const startedAt = Date.now();
-    const names = Array.from({ length: level }, (_, index) => `speedtest-${index + 1}.bin`);
 
     try {
-        await Promise.all(
-            names.map(name => uploadFile(FOLDER, testFile, name, { maxAttempts: 2 }))
-        );
+        await uploadFile(FOLDER, testFile, name, { maxAttempts: 2 });
     } finally {
         if (!KEEP) {
-            for (const name of names) {
-                try { deleteObject(objectKeyFor(FOLDER, name)); } catch { }
-            }
+            try { deleteObject(objectKeyFor(FOLDER, name)); } catch { }
         }
     }
 
     const seconds = Math.max(0.1, (Date.now() - startedAt) / 1000);
-    const bytes = SIZE_MB * 1024 * 1024 * level;
+    const bytes = SIZE_MB * 1024 * 1024;
 
     return { level, seconds, total: bytes / seconds, perConnection: bytes / seconds / level };
 }
