@@ -5,6 +5,7 @@ import requests
 import yt_dlp
 import tempfile
 import time
+import ftplib
 
 import subprocess
 import json
@@ -13,7 +14,20 @@ import json
 SITE_URL = os.environ.get("SITE_URL", "").rstrip("/")
 SYNC_API_TOKEN = os.environ.get("SYNC_API_TOKEN", "")
 YOUTUBE_COOKIES_DATA = os.environ.get("YOUTUBE_COOKIES", "")
-ABREHAMRAHI_REFRESH_TOKEN = os.environ.get("ABREHAMRAHI_REFRESH_TOKEN", "")
+
+# تنظیمات آپلود در هاست اشتراکی از طریق FTP
+FTP_HOST = os.environ.get("FTP_HOST", "").strip()
+FTP_USER = os.environ.get("FTP_USER", "").strip()
+FTP_PASSWORD = os.environ.get("FTP_PASSWORD", "")
+FTP_PORT = int(os.environ.get("FTP_PORT") or 21)
+# مسیر پوشه ویدیوها روی هاست، نسبت به ریشه‌ای که با FTP وارد می‌شوید
+FTP_REMOTE_DIR = (os.environ.get("FTP_REMOTE_DIR") or "public_html/uploads/videos").strip("/")
+# آدرس عمومی همان پوشه؛ اگر خالی باشد از SITE_URL ساخته می‌شود
+FTP_PUBLIC_URL = os.environ.get("FTP_PUBLIC_URL", "").rstrip("/")
+# در صورت نیاز هاست به FTPS یا حالت فعال (Active) این دو را true کنید
+FTP_SECURE = (os.environ.get("FTP_SECURE") or "false").lower() in ("1", "true", "yes")
+FTP_PASSIVE = (os.environ.get("FTP_PASSIVE") or "true").lower() in ("1", "true", "yes")
+FTP_TIMEOUT = int(os.environ.get("FTP_TIMEOUT") or 120)
 
 def get_pending_videos():
     url = f"{SITE_URL}/api/v1/sync/pending-videos"
@@ -99,49 +113,106 @@ def download_video(url, output_dir, cookie_path=None):
                 print("💡 لطفاً مقدار YOUTUBE_COOKIES را در GitHub Secrets با کوکی جدید (از پنجره Incognito) به‌روزرسانی کنید.")
         return None
 
-def upload_to_hamrahi(file_path, folder_name="Videos"):
-    """Upload downloaded video to AbreHamrahi Cloud using hamrahi_uploader.cjs"""
-    if not ABREHAMRAHI_REFRESH_TOKEN:
-        print("❌ خطا: متغیر محیطی ABREHAMRAHI_REFRESH_TOKEN تنظیم نشده است.")
+def public_url_for(file_name):
+    """ساخت لینک عمومی فایل آپلودشده روی هاست اشتراکی"""
+    if FTP_PUBLIC_URL:
+        base = FTP_PUBLIC_URL
+    else:
+        # public_html/uploads/videos → {SITE_URL}/uploads/videos
+        relative_path = re.sub(r"^public_html", "", FTP_REMOTE_DIR)
+        base = f"{SITE_URL}/{relative_path.strip('/')}" if relative_path else SITE_URL
+
+    if not base.startswith(("http://", "https://")):
+        print("⚠️ هشدار: آدرس عمومی ویدیو ساخته نشد. مقدار FTP_PUBLIC_URL یا SITE_URL را بررسی کنید.")
         return None
 
-    current_dir = os.path.dirname(os.path.abspath(__file__))
-    uploader_script = os.path.join(current_dir, "hamrahi_uploader.cjs")
+    return f"{base.rstrip('/')}/{file_name}"
 
-    if not os.path.exists(uploader_script):
-        print(f"❌ خطا: اسکریپت آپلودر ابر همراهی یافت نشد: {uploader_script}")
+
+def connect_ftp():
+    """اتصال و ورود به FTP هاست اشتراکی (در صورت نیاز FTPS)"""
+    ftp = ftplib.FTP_TLS() if FTP_SECURE else ftplib.FTP()
+    ftp.connect(FTP_HOST, FTP_PORT, timeout=FTP_TIMEOUT)
+    ftp.login(FTP_USER, FTP_PASSWORD)
+    if FTP_SECURE:
+        ftp.prot_p()
+    ftp.set_pasv(FTP_PASSIVE)
+    return ftp
+
+
+def ensure_remote_dir(ftp, remote_dir):
+    """ایجاد پوشه‌های مسیر مقصد در صورت نبودن (به صورت بازگشتی)"""
+    current_path = ""
+    for part in remote_dir.split("/"):
+        if not part:
+            continue
+        current_path = f"{current_path}/{part}" if current_path else part
+        try:
+            ftp.mkd(current_path)
+            print(f"📁 پوشه روی هاست ایجاد شد: {current_path}")
+        except ftplib.error_perm:
+            # پوشه از قبل وجود دارد
+            pass
+
+
+def upload_to_ftp(file_path, max_attempts=3):
+    """آپلود ویدیو دانلودشده در هاست اشتراکی از طریق FTP و بازگرداندن لینک عمومی"""
+    if not FTP_HOST or not FTP_USER or not FTP_PASSWORD:
+        print("❌ خطا: متغیرهای FTP_HOST، FTP_USER و FTP_PASSWORD تنظیم نشده‌اند.")
         return None
 
-    file_size_mb = os.path.getsize(file_path) / (1024 * 1024)
-    print(f"☁️ در حال آپلود ویدیو ({file_size_mb:.2f} MB) در پوشه {folder_name} ابر همراهی...")
+    file_name = os.path.basename(file_path)
+    remote_path = f"{FTP_REMOTE_DIR}/{file_name}" if FTP_REMOTE_DIR else file_name
+    file_size = os.path.getsize(file_path)
+    public_url = public_url_for(file_name)
 
-    try:
-        cmd = [
-            "node",
-            uploader_script,
-            "--refresh-token", ABREHAMRAHI_REFRESH_TOKEN,
-            "--file", file_path,
-            "--folder", folder_name,
-            "--concurrency", "4"
-        ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
-        output = proc.stdout
+    print(f"☁️ در حال آپلود ویدیو ({file_size / (1024 * 1024):.2f} MB) در هاست: {remote_path}")
 
-        # Find public link from uploader output
-        match = re.search(r"Public Link:\s*(https?://[^\s\n]+)", output)
-        if match:
-            public_url = match.group(1).strip()
-            print(f"🔗 لینک مستقیم ابر همراهی دریافت شد: {public_url}")
-            return public_url
-        else:
-            print(f"⚠️ آپلود انجام شد اما لینک پابلیک استخراج نشد. خروجی:\n{output}")
-            return None
-    except subprocess.CalledProcessError as e:
-        print(f"❌ خطای آپلود در ابر همراهی (exit {e.returncode}):\n{e.stderr or e.stdout}")
-        return None
-    except Exception as e:
-        print(f"❌ خطای غیرمنتظره در ارتباط با آپلودر همراهی: {e}")
-        return None
+    for attempt in range(1, max_attempts + 1):
+        ftp = None
+        try:
+            ftp = connect_ftp()
+            ensure_remote_dir(ftp, FTP_REMOTE_DIR)
+
+            # اگر همین فایل با همین حجم از قبل روی هاست هست، دوباره منتقل نمی‌شود
+            try:
+                if ftp.size(remote_path) == file_size:
+                    print("✅ فایل با همین حجم از قبل روی هاست موجود است؛ نیازی به آپلود مجدد نیست.")
+                    return public_url
+            except ftplib.error_perm:
+                pass
+
+            with open(file_path, "rb") as handle:
+                ftp.storbinary(f"STOR {remote_path}", handle, blocksize=1024 * 1024)
+
+            try:
+                uploaded_size = ftp.size(remote_path)
+            except ftplib.error_perm:
+                uploaded_size = file_size
+
+            if uploaded_size == file_size:
+                print(f"🔗 لینک مستقیم ویدیو روی هاست: {public_url}")
+                return public_url
+
+            print(f"⚠️ حجم فایل روی هاست ({uploaded_size}) با فایل محلی ({file_size}) برابر نیست.")
+        except Exception as e:
+            print(f"❌ تلاش {attempt}/{max_attempts} آپلود FTP ناموفق بود: {e}")
+        finally:
+            if ftp is not None:
+                try:
+                    ftp.quit()
+                except Exception:
+                    try:
+                        ftp.close()
+                    except Exception:
+                        pass
+
+        if attempt < max_attempts:
+            print("🔄 تلاش مجدد آپلود پس از ۵ ثانیه...")
+            time.sleep(5)
+
+    print("❌ آپلود در هاست اشتراکی ناموفق بود.")
+    return None
 
 def save_video_link_to_site(item_type, item_id, public_url):
     """Send public URL to website API to update database"""
@@ -172,12 +243,14 @@ def save_video_link_to_site(item_type, item_id, public_url):
 
 def main():
     print("========================================")
-    print("🎮 YouTube to AbreHamrahi Sync Worker")
+    print("🎮 YouTube to Shared Host (FTP) Sync Worker")
     print("========================================")
 
-    # بررسی توکن ابر همراهی
-    if not ABREHAMRAHI_REFRESH_TOKEN:
-        print("⚠️ هشدار: متغیر ABREHAMRAHI_REFRESH_TOKEN تنظیم نشده است. لطفاً آن را در گیت‌هاب Secrets قرار دهید.")
+    # بررسی تنظیمات FTP هاست اشتراکی
+    if not FTP_HOST or not FTP_USER or not FTP_PASSWORD:
+        print("⚠️ هشدار: متغیرهای FTP_HOST، FTP_USER و FTP_PASSWORD تنظیم نشده‌اند. لطفاً آن‌ها را در گیت‌هاب Secrets قرار دهید.")
+    else:
+        print(f"🖥️ مقصد آپلود: {FTP_HOST}:{FTP_PORT} → {FTP_REMOTE_DIR}")
 
     # تعیین مسیر کوکی
     cookie_path = None
@@ -223,13 +296,13 @@ def main():
                 # ۱. دانلود ویدیو با استفاده از کوکی
                 downloaded_file = download_video(yt_url, temp_dir, cookie_path)
                 
-                # ۲. آپلود در ابر همراهی و ثبت لینک در سایت
+                # ۲. آپلود در هاست اشتراکی از طریق FTP و ثبت لینک در سایت
                 if downloaded_file and os.path.exists(downloaded_file):
-                    public_url = upload_to_hamrahi(downloaded_file, folder_name="Videos")
+                    public_url = upload_to_ftp(downloaded_file)
                     if public_url:
                         save_video_link_to_site(item_type, item_id, public_url)
                     else:
-                        print("⚠️ آپلود در ابر همراهی ناموفق بود.")
+                        print("⚠️ آپلود در هاست اشتراکی ناموفق بود.")
 
                     # پاک کردن فایل موقت پس از آپلود
                     if os.path.exists(downloaded_file):

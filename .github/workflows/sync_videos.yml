@@ -20,11 +20,6 @@ jobs:
           python-version: '3.11'
           cache: 'pip'
 
-      - name: Setup Node.js (for AbreHamrahi Uploader)
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-
       - name: Install Deno (JavaScript Runtime for YouTube Solver)
         uses: denoland/setup-deno@v2
         with:
@@ -44,7 +39,13 @@ jobs:
         env:
           SITE_URL: ${{ secrets.SITE_URL }}
           SYNC_API_TOKEN: ${{ secrets.SYNC_API_TOKEN }}
-          ABREHAMRAHI_REFRESH_TOKEN: ${{ secrets.ABREHAMRAHI_REFRESH_TOKEN }}
           YOUTUBE_COOKIES: ${{ secrets.YOUTUBE_COOKIES }}
+          FTP_HOST: ${{ secrets.FTP_HOST }}
+          FTP_USER: ${{ secrets.FTP_USER }}
+          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
+          FTP_PORT: ${{ secrets.FTP_PORT }}
+          FTP_REMOTE_DIR: ${{ secrets.FTP_REMOTE_DIR }}
+          FTP_PUBLIC_URL: ${{ secrets.FTP_PUBLIC_URL }}
+          FTP_SECURE: ${{ secrets.FTP_SECURE }}
         run: |
           python worker.py
