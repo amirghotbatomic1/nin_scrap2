@@ -9,9 +9,9 @@
  * 3. Downloads Base Game, Updates, DLCs via high-speed pipeline (aria2 / stream)
  * 4. Validates downloaded file (rejects HTML/403 error pages)
  * 5. Packages & splits into 2GB password-protected parts (.part1.rar, .part2.rar) if > 2GB
- * 6. Uploads all parts to the download host over FTP (folders: Nintendo_Switch/<Game_Title>/...)
+ * 6. Uploads all parts to AbreHamrahi Cloud with structured folders (Nintendo_Switch/<Game_Title>/...)
  * 7. Cleans up local files to preserve runner disk space
- * 8. Sends public FTP links and part metadata back to website API (/api/v1/games/queue/complete)
+ * 8. Sends public Hamrahi links and part metadata back to website API (/api/v1/games/queue/complete)
  */
 
 const https = require('https');
@@ -33,10 +33,11 @@ const {
 } = require('./nswpedia_scraper.cjs');
 
 const {
-    uploadFileToFtp,
-    assertConfig: assertFtpConfig,
-    describeConfig: describeFtpConfig,
-} = require('./ftp_uploader.cjs');
+    getAccessToken,
+    resolveFolderPath,
+    findExistingFileInHamrahi,
+    uploadFileToHamrahi
+} = require('./hamrahi_uploader.cjs');
 
 // Parse CLI flags
 const args = process.argv.slice(2);
@@ -55,6 +56,7 @@ if (rawSiteUrl && !rawSiteUrl.startsWith('http://') && !rawSiteUrl.startsWith('h
 }
 const API_BASE_URL = rawSiteUrl.replace(/\/$/, '');
 const SYNC_TOKEN = params['api-token'] || process.env.SYNC_API_TOKEN || '';
+const REFRESH_TOKEN = params['refresh-token'] || process.env.ABREHAMRAHI_REFRESH_TOKEN;
 const DEST_DIR = params['dest-dir'] || path.join(process.cwd(), 'downloads');
 const TARGET_SITE_URL = params['target-site-url'] || params['site-game-url'] || null;
 const SINGLE_URL = params['single-url'] || null;
@@ -67,7 +69,7 @@ const DIRECT_UPDATE_URL = params['direct-update-url'] || null;
 const DIRECT_DLC_URL = params['direct-dlc-url'] || null;
 const SYSTEM_PLATFORM = params['platform'] || params['system-platform'] || process.env.SYSTEM_PLATFORM || 'Nintendo Switch';
 const ZIP_PASSWORD = params['zip-password'] || process.env.ZIP_PASSWORD || '';
-const PART_SIZE_MB = parseInt(params['part-size-mb'] || '950', 10) || 950; // 950MB parts (safe for resumable FTP uploads)
+const PART_SIZE_MB = parseInt(params['part-size-mb'] || '950', 10) || 950; // 950MB parts (AbreHamrahi storage safe limit)
 const BATCH_LIMIT = parseInt(params['limit'] || '50', 10) || 50;
 const FORCE_REUPLOAD = params['force-reupload'] === true || params['force'] === true || process.env.FORCE_REUPLOAD === 'true';
 const MAX_RUN_MINUTES = parseInt(params['max-time-minutes'] || process.env.MAX_RUN_MINUTES || '180', 10) || 180; // Soft time limit in minutes
@@ -757,12 +759,11 @@ async function run() {
     console.log('===============================================================');
     console.log(`🌐 Target Website API: ${API_BASE_URL}`);
 
-    try {
-        assertFtpConfig();
-    } catch (ftpConfigErr) {
-        console.error(`❌ Error: ${ftpConfigErr.message}`);
+    if (!REFRESH_TOKEN) {
+        console.error('❌ Error: Missing ABREHAMRAHI_REFRESH_TOKEN environment variable.');
         process.exit(1);
     }
+
     if (!fs.existsSync(DEST_DIR)) {
         fs.mkdirSync(DEST_DIR, { recursive: true });
     }
@@ -811,10 +812,10 @@ async function run() {
 
     console.log(`✨ Found ${queueItems.length} game(s) to process.\n`);
 
-    // 2. Prepare the download host (FTP) upload target
-    console.log('☁️ Preparing the download host (FTP) upload target...');
-    describeFtpConfig();
-    console.log('');
+    // 2. Authenticate with AbreHamrahi
+    console.log('🔑 Authenticating with AbreHamrahi Cloud Storage...');
+    const accessToken = await getAccessToken(REFRESH_TOKEN);
+    console.log('✅ AbreHamrahi authentication successful!\n');
 
     for (const item of queueItems) {
         console.log('---------------------------------------------------------------');
@@ -1130,7 +1131,7 @@ async function run() {
                 throw new Error('No downloadable direct ROM links found on the game page. Tip: If this site uses DataNodes or captcha, use --direct-rom-url with the final link after 1 click in browser.');
             }
 
-            console.log(`📦 Selected ${selectedFiles.length} file(s) for download & FTP upload.`);
+            console.log(`📦 Selected ${selectedFiles.length} file(s) for download & AbreHamrahi upload.`);
             for (const sf of selectedFiles) {
                 console.log(`    - ${sf.name} [${sf.type}]: ${sf.mirrors.length} mirror(s) available`);
             }
@@ -1154,8 +1155,9 @@ async function run() {
                 console.log(`    Mirrors: ${fileItem.mirrors.length} candidate mirror(s)`);
 
                 const baseRarName = generateRomFilename(gameData.title, fileItem, '.rar');
+                const cleanBaseName = baseRarName.replace(/\.(rar|zip|7z)$/i, '');
                 const subFolder = fileItem.type === 'Base Game' ? 'Base_Game' : (fileItem.type === 'Update' ? 'Updates' : 'DLC');
-                const targetFtpFolder = `${gameFolderName}/${subFolder}`;
+                const targetHamrahiFolder = `${gameFolderName}/${subFolder}`;
 
                 let fileSuccess = false;
                 let lastFileError = null;
@@ -1167,8 +1169,35 @@ async function run() {
                             await new Promise(r => setTimeout(r, 4000));
                         }
 
-                        if (FORCE_REUPLOAD) {
-                            console.log(`    ⚡ [FORCE RE-UPLOAD] Existing parts on the FTP host will be overwritten.`);
+                        console.log(`    🔑 Refreshing AbreHamrahi access token...`);
+                        const currentAccessToken = await getAccessToken(REFRESH_TOKEN);
+
+                        console.log(`    ☁️ Resolving AbreHamrahi folder: "${targetHamrahiFolder}"...`);
+                        const folderId = await resolveFolderPath(currentAccessToken, targetHamrahiFolder, REFRESH_TOKEN);
+
+                        // Candidate filenames to check in AbreHamrahi before downloading
+                        const candidateNames = [
+                            baseRarName,
+                            `${cleanBaseName}.part1.rar`,
+                            `${cleanBaseName}.part01.rar`,
+                            `${cleanBaseName}.rar`,
+                            `${cleanBaseName}.zip`,
+                            `${cleanBaseName}.7z.001`,
+                            fileItem.name,
+                            baseRarName.replace(/\.rar$/i, '.nsp'),
+                            baseRarName.replace(/\.rar$/i, '.xci'),
+                            fileItem.name.replace(/\.[a-zA-Z0-9]+$/, '') + '.rar',
+                            `${cleanFolderName(gameData.title)}_${subFolder}.rar`,
+                            `${cleanFolderName(gameData.title)}.rar`
+                        ];
+
+                        // Check if file already exists in AbreHamrahi
+                        let existingCloudFile = null;
+                        if (!FORCE_REUPLOAD) {
+                            console.log(`    🔍 Checking if file already exists on AbreHamrahi Cloud...`);
+                            existingCloudFile = await findExistingFileInHamrahi(currentAccessToken, folderId, candidateNames, REFRESH_TOKEN);
+                        } else {
+                            console.log(`    ⚡ [FORCE RE-UPLOAD] Skipping cloud cache check - will re-download, split into 950MB parts & re-upload.`);
                         }
 
                         let fileTypeKey = 'base_game';
@@ -1190,237 +1219,273 @@ async function run() {
                             }
                         }
 
-                        // Step A: Download file from candidate mirrors (with automatic fallback)
-                        let dlResult = null;
-                        let lastDlError = null;
-                        let downloadedFilePath = null;
-                        let multiPartTempDir = null;
+                        if (existingCloudFile) {
+                            if (!existingCloudFile.public_url || !existingCloudFile.public_url.startsWith('http')) {
+                                throw new Error(`Existing cloud file "${existingCloudFile.name}" has invalid/empty public URL!`);
+                            }
+                            console.log(`    ⚡ [CACHE HIT] Reusing existing cloud file without re-downloading: ${existingCloudFile.public_url}`);
+                            uploadedFiles.push({
+                                file_type: fileTypeKey,
+                                title: existingCloudFile.name,
+                                display_title: baseDisplayTitle,
+                                version: fileItem.version || 'v1.0.0',
+                                file_size: formatBytes(existingCloudFile.size),
+                                file_format: existingCloudFile.name.endsWith('.rar') ? 'RAR' : (existingCloudFile.name.endsWith('.7z') ? '7Z' : 'ZIP'),
+                                password: ZIP_PASSWORD,
+                                part_number: 1,
+                                total_parts: 1,
+                                server_name: 'سرور اختصاصی مستقیم ابر همراهی (نیم‌بها)',
+                                download_url: existingCloudFile.public_url,
+                                folder_path: targetHamrahiFolder,
+                                hamrahi_id: existingCloudFile.id,
+                            });
+                            fileSuccess = true;
+                            break;
+                        } else {
+                            // Step A: Download file from candidate mirrors (with automatic fallback)
+                            let dlResult = null;
+                            let lastDlError = null;
+                            let downloadedFilePath = null;
+                            let multiPartTempDir = null;
 
-                        const tempExt = fileItem.format ? `.${fileItem.format.toLowerCase()}` : '.nsp';
-                        const tempDownloadName = `download_${Date.now()}_${cleanFolderName(gameData.title)}${tempExt}`;
-                        const tempLocalFilePath = path.join(DEST_DIR, tempDownloadName);
+                            const tempExt = fileItem.format ? `.${fileItem.format.toLowerCase()}` : '.nsp';
+                            const tempDownloadName = `download_${Date.now()}_${cleanFolderName(gameData.title)}${tempExt}`;
+                            const tempLocalFilePath = path.join(DEST_DIR, tempDownloadName);
 
-                        for (let mIdx = 0; mIdx < fileItem.mirrors.length; mIdx++) {
-                            const currentMirror = fileItem.mirrors[mIdx];
+                            for (let mIdx = 0; mIdx < fileItem.mirrors.length; mIdx++) {
+                                const currentMirror = fileItem.mirrors[mIdx];
 
-                            // Multi-part download handling
-                            if (currentMirror.parts && currentMirror.parts.length > 1) {
-                                const partsTempDir = path.join(DEST_DIR, `multipart_${Date.now()}`);
-                                fs.mkdirSync(partsTempDir, { recursive: true });
-                                const downloadedPartPaths = [];
-                                let totalMultiBytes = 0;
+                                // Multi-part download handling
+                                if (currentMirror.parts && currentMirror.parts.length > 1) {
+                                    const partsTempDir = path.join(DEST_DIR, `multipart_${Date.now()}`);
+                                    fs.mkdirSync(partsTempDir, { recursive: true });
+                                    const downloadedPartPaths = [];
+                                    let totalMultiBytes = 0;
 
-                                console.log(`    📦 [Mirror ${mIdx + 1}/${fileItem.mirrors.length}] Downloading ${currentMirror.parts.length} parts into ${partsTempDir}...`);
-                                try {
-                                    for (let pIdx = 0; pIdx < currentMirror.parts.length; pIdx++) {
-                                        let partUrl = currentMirror.parts[pIdx];
-                                        if (partUrl && partUrl.includes('share.zip/file/')) {
-                                            try {
-                                                console.log(`    🔐 Resolving share.zip Captcha for part ${pIdx + 1}/${currentMirror.parts.length}...`);
-                                                const resolved = await resolveShareZipDirectLink(partUrl);
-                                                if (resolved) partUrl = resolved;
-                                            } catch (szErr) {
-                                                console.warn(`    ⚠️ Failed to solve share.zip captcha for part ${pIdx + 1}: ${szErr.message}`);
-                                            }
-                                        }
-
-                                        let partFileName = '';
-                                        try {
-                                            partFileName = decodeURIComponent(new URL(partUrl).pathname.split('/').pop() || '');
-                                        } catch { }
-                                        if (!partFileName || !/\.(rar|zip|7z|r\d{2}|\d{3})$/i.test(partFileName)) {
-                                            partFileName = `archive.part${pIdx + 1}.rar`;
-                                        }
-                                        if (pIdx > 0) {
-                                            console.log(`    ⏳ Waiting 5s before downloading next part to avoid rate-limit (429)...`);
-                                            await new Promise(r => setTimeout(r, 5000));
-                                        }
-                                        const partLocalPath = path.join(partsTempDir, partFileName);
-                                        console.log(`    📥 Downloading Part ${pIdx + 1}/${currentMirror.parts.length}: ${partFileName}`);
-                                        let partRes = null;
-                                        let partErr = null;
-                                        for (let partAttempt = 1; partAttempt <= 3; partAttempt++) {
-                                            try {
-                                                partRes = await downloadRomFile(partUrl, partLocalPath);
-                                                partErr = null;
-                                                break;
-                                            } catch (e) {
-                                                partErr = e;
-                                                if (partAttempt < 3) {
-                                                    const waitSec = partAttempt * 15;
-                                                    console.warn(`    ⚠️ Part ${pIdx + 1} failed (attempt ${partAttempt}/3): ${e.message}. Retrying in ${waitSec}s...`);
-                                                    await new Promise(r => setTimeout(r, waitSec * 1000));
+                                    console.log(`    📦 [Mirror ${mIdx + 1}/${fileItem.mirrors.length}] Downloading ${currentMirror.parts.length} parts into ${partsTempDir}...`);
+                                    try {
+                                        for (let pIdx = 0; pIdx < currentMirror.parts.length; pIdx++) {
+                                            let partUrl = currentMirror.parts[pIdx];
+                                            if (partUrl && partUrl.includes('share.zip/file/')) {
+                                                try {
+                                                    console.log(`    🔐 Resolving share.zip Captcha for part ${pIdx + 1}/${currentMirror.parts.length}...`);
+                                                    const resolved = await resolveShareZipDirectLink(partUrl);
+                                                    if (resolved) partUrl = resolved;
+                                                } catch (szErr) {
+                                                    console.warn(`    ⚠️ Failed to solve share.zip captcha for part ${pIdx + 1}: ${szErr.message}`);
                                                 }
                                             }
+
+                                            let partFileName = '';
+                                            try {
+                                                partFileName = decodeURIComponent(new URL(partUrl).pathname.split('/').pop() || '');
+                                            } catch { }
+                                            if (!partFileName || !/\.(rar|zip|7z|r\d{2}|\d{3})$/i.test(partFileName)) {
+                                                partFileName = `archive.part${pIdx + 1}.rar`;
+                                            }
+                                            if (pIdx > 0) {
+                                                console.log(`    ⏳ Waiting 5s before downloading next part to avoid rate-limit (429)...`);
+                                                await new Promise(r => setTimeout(r, 5000));
+                                            }
+                                            const partLocalPath = path.join(partsTempDir, partFileName);
+                                            console.log(`    📥 Downloading Part ${pIdx + 1}/${currentMirror.parts.length}: ${partFileName}`);
+                                            let partRes = null;
+                                            let partErr = null;
+                                            for (let partAttempt = 1; partAttempt <= 3; partAttempt++) {
+                                                try {
+                                                    partRes = await downloadRomFile(partUrl, partLocalPath);
+                                                    partErr = null;
+                                                    break;
+                                                } catch (e) {
+                                                    partErr = e;
+                                                    if (partAttempt < 3) {
+                                                        const waitSec = partAttempt * 15;
+                                                        console.warn(`    ⚠️ Part ${pIdx + 1} failed (attempt ${partAttempt}/3): ${e.message}. Retrying in ${waitSec}s...`);
+                                                        await new Promise(r => setTimeout(r, waitSec * 1000));
+                                                    }
+                                                }
+                                            }
+                                            if (partErr) throw partErr;
+                                            totalMultiBytes += partRes.totalBytes;
+                                            downloadedPartPaths.push(partLocalPath);
+                                            console.log(`\n    ✅ Part ${pIdx + 1}/${currentMirror.parts.length} downloaded (${formatBytes(partRes.totalBytes)})`);
                                         }
-                                        if (partErr) throw partErr;
-                                        totalMultiBytes += partRes.totalBytes;
-                                        downloadedPartPaths.push(partLocalPath);
-                                        console.log(`\n    ✅ Part ${pIdx + 1}/${currentMirror.parts.length} downloaded (${formatBytes(partRes.totalBytes)})`);
+                                        dlResult = { totalBytes: totalMultiBytes };
+                                        downloadedFilePath = downloadedPartPaths[0];
+                                        multiPartTempDir = partsTempDir;
+                                        break;
+                                    } catch (multiErr) {
+                                        lastDlError = multiErr;
+                                        console.warn(`\n    ⚠️ Multi-part download failed on mirror ${mIdx + 1}: ${multiErr.message}`);
+                                        try { fs.rmSync(partsTempDir, { recursive: true, force: true }); } catch { }
+                                        continue;
                                     }
-                                    dlResult = { totalBytes: totalMultiBytes };
-                                    downloadedFilePath = downloadedPartPaths[0];
-                                    multiPartTempDir = partsTempDir;
-                                    break;
-                                } catch (multiErr) {
-                                    lastDlError = multiErr;
-                                    console.warn(`\n    ⚠️ Multi-part download failed on mirror ${mIdx + 1}: ${multiErr.message}`);
-                                    try { fs.rmSync(partsTempDir, { recursive: true, force: true }); } catch { }
-                                    continue;
-                                }
-                            }
-
-                            let sourceUrl = currentMirror.directUrl;
-
-                            // Check if the direct presigned URL has expired while previous parts were uploading
-                            const expired = isDirectUrlExpired(sourceUrl, 180);
-                            if (expired && currentMirror.intermediateUrl) {
-                                console.log(`    ⏳ Direct URL for mirror ${mIdx + 1} has expired or will expire shortly. Resolving fresh direct download link...`);
-                                try {
-                                    const freshDirect = await resolveDirectDownloadLink(currentMirror.intermediateUrl, {
-                                        referer: gameData.downloadPageUrl || item.nswpedia_url
-                                    });
-                                    if (freshDirect) {
-                                        sourceUrl = freshDirect;
-                                        currentMirror.directUrl = freshDirect;
-                                        console.log(`    ✨ Successfully refreshed direct mirror link.`);
-                                    }
-                                } catch (freshErr) {
-                                    console.warn(`    ⚠️ Failed to refresh direct link from intermediate URL: ${freshErr.message}`);
-                                }
-                            }
-
-                            // If sourceUrl is a share.zip page link, automatically resolve captcha to direct storage URL
-                            if (sourceUrl && sourceUrl.includes('share.zip/file/')) {
-                                try {
-                                    console.log(`    🔐 Resolving share.zip Captcha for mirror ${mIdx + 1}...`);
-                                    const resolved = await resolveShareZipDirectLink(sourceUrl);
-                                    if (resolved) {
-                                        sourceUrl = resolved;
-                                    }
-                                } catch (szErr) {
-                                    console.warn(`    ⚠️ Failed to solve share.zip captcha for mirror ${mIdx + 1}: ${szErr.message}`);
-                                }
-                            }
-
-                            console.log(`    📥 [Mirror ${mIdx + 1}/${fileItem.mirrors.length}] Trying source: ${sourceUrl} (${currentMirror.server || 'Direct'})`);
-                            console.log(`    Saving temporary download to: ${tempLocalFilePath}`);
-
-                            try {
-                                dlResult = await downloadRomFile(sourceUrl, tempLocalFilePath);
-                                console.log(`\n    ✅ Downloaded successfully from Mirror ${mIdx + 1}: ${formatBytes(dlResult.totalBytes)}`);
-
-                                // Validate downloaded file header & magic bytes immediately
-                                console.log(`    🔍 Inspecting file header & magic bytes...`);
-                                const isSwitch2Game = currentPlatform === 'Nintendo Switch 2';
-                                const validRomPath = processAndValidateRomFile(tempLocalFilePath, DEST_DIR, isSwitch2Game);
-                                downloadedFilePath = validRomPath;
-                                break;
-                            } catch (dlErr) {
-                                lastDlError = dlErr;
-                                console.warn(`\n    ⚠️ Mirror ${mIdx + 1} failed: ${dlErr.message}`);
-                                if (fs.existsSync(tempLocalFilePath)) {
-                                    try { fs.unlinkSync(tempLocalFilePath); } catch { }
                                 }
 
-                                // If failed with 403 or abort, try to re-resolve intermediate URL once more
-                                if (currentMirror.intermediateUrl && !expired) {
-                                    console.log(`    🔄 Attempting to re-resolve fresh direct link after download failure...`);
+                                let sourceUrl = currentMirror.directUrl;
+
+                                // Check if the direct presigned URL has expired while previous parts were uploading
+                                const expired = isDirectUrlExpired(sourceUrl, 180);
+                                if (expired && currentMirror.intermediateUrl) {
+                                    console.log(`    ⏳ Direct URL for mirror ${mIdx + 1} has expired or will expire shortly. Resolving fresh direct download link...`);
                                     try {
                                         const freshDirect = await resolveDirectDownloadLink(currentMirror.intermediateUrl, {
                                             referer: gameData.downloadPageUrl || item.nswpedia_url
                                         });
-                                        if (freshDirect && freshDirect !== sourceUrl) {
+                                        if (freshDirect) {
                                             sourceUrl = freshDirect;
                                             currentMirror.directUrl = freshDirect;
-                                            console.log(`    📥 Retrying mirror ${mIdx + 1} with freshly resolved direct URL...`);
-                                            dlResult = await downloadRomFile(sourceUrl, tempLocalFilePath);
-                                            console.log(`\n    ✅ Downloaded successfully on retry from Mirror ${mIdx + 1}: ${formatBytes(dlResult.totalBytes)}`);
-
-                                            // Validate on retry as well
-                                            console.log(`    🔍 Inspecting file header & magic bytes...`);
-                                            const isSwitch2Game = currentPlatform === 'Nintendo Switch 2';
-                                            const validRomPath = processAndValidateRomFile(tempLocalFilePath, DEST_DIR, isSwitch2Game);
-                                            downloadedFilePath = validRomPath;
-                                            break;
+                                            console.log(`    ✨ Successfully refreshed direct mirror link.`);
                                         }
-                                    } catch (retryErr) {
-                                        console.warn(`    ⚠️ Re-resolve retry failed: ${retryErr.message}`);
-                                        if (fs.existsSync(tempLocalFilePath)) {
-                                            try { fs.unlinkSync(tempLocalFilePath); } catch { }
-                                        }
+                                    } catch (freshErr) {
+                                        console.warn(`    ⚠️ Failed to refresh direct link from intermediate URL: ${freshErr.message}`);
                                     }
                                 }
 
-                                if (mIdx < fileItem.mirrors.length - 1) {
-                                    console.log(`    🔄 Falling back to mirror ${mIdx + 2}/${fileItem.mirrors.length}...`);
+                                // If sourceUrl is a share.zip page link, automatically resolve captcha to direct storage URL
+                                if (sourceUrl && sourceUrl.includes('share.zip/file/')) {
+                                    try {
+                                        console.log(`    🔐 Resolving share.zip Captcha for mirror ${mIdx + 1}...`);
+                                        const resolved = await resolveShareZipDirectLink(sourceUrl);
+                                        if (resolved) {
+                                            sourceUrl = resolved;
+                                        }
+                                    } catch (szErr) {
+                                        console.warn(`    ⚠️ Failed to solve share.zip captcha for mirror ${mIdx + 1}: ${szErr.message}`);
+                                    }
+                                }
+
+                                console.log(`    📥 [Mirror ${mIdx + 1}/${fileItem.mirrors.length}] Trying source: ${sourceUrl} (${currentMirror.server || 'Direct'})`);
+                                console.log(`    Saving temporary download to: ${tempLocalFilePath}`);
+
+                                try {
+                                    dlResult = await downloadRomFile(sourceUrl, tempLocalFilePath);
+                                    console.log(`\n    ✅ Downloaded successfully from Mirror ${mIdx + 1}: ${formatBytes(dlResult.totalBytes)}`);
+
+                                    // Validate downloaded file header & magic bytes immediately
+                                    console.log(`    🔍 Inspecting file header & magic bytes...`);
+                                    const isSwitch2Game = currentPlatform === 'Nintendo Switch 2';
+                                    const validRomPath = processAndValidateRomFile(tempLocalFilePath, DEST_DIR, isSwitch2Game);
+                                    downloadedFilePath = validRomPath;
+                                    break;
+                                } catch (dlErr) {
+                                    lastDlError = dlErr;
+                                    console.warn(`\n    ⚠️ Mirror ${mIdx + 1} failed: ${dlErr.message}`);
+                                    if (fs.existsSync(tempLocalFilePath)) {
+                                        try { fs.unlinkSync(tempLocalFilePath); } catch { }
+                                    }
+
+                                    // If failed with 403 or abort, try to re-resolve intermediate URL once more
+                                    if (currentMirror.intermediateUrl && !expired) {
+                                        console.log(`    🔄 Attempting to re-resolve fresh direct link after download failure...`);
+                                        try {
+                                            const freshDirect = await resolveDirectDownloadLink(currentMirror.intermediateUrl, {
+                                                referer: gameData.downloadPageUrl || item.nswpedia_url
+                                            });
+                                            if (freshDirect && freshDirect !== sourceUrl) {
+                                                sourceUrl = freshDirect;
+                                                currentMirror.directUrl = freshDirect;
+                                                console.log(`    📥 Retrying mirror ${mIdx + 1} with freshly resolved direct URL...`);
+                                                dlResult = await downloadRomFile(sourceUrl, tempLocalFilePath);
+                                                console.log(`\n    ✅ Downloaded successfully on retry from Mirror ${mIdx + 1}: ${formatBytes(dlResult.totalBytes)}`);
+
+                                                // Validate on retry as well
+                                                console.log(`    🔍 Inspecting file header & magic bytes...`);
+                                                const isSwitch2Game = currentPlatform === 'Nintendo Switch 2';
+                                                const validRomPath = processAndValidateRomFile(tempLocalFilePath, DEST_DIR, isSwitch2Game);
+                                                downloadedFilePath = validRomPath;
+                                                break;
+                                            }
+                                        } catch (retryErr) {
+                                            console.warn(`    ⚠️ Re-resolve retry failed: ${retryErr.message}`);
+                                            if (fs.existsSync(tempLocalFilePath)) {
+                                                try { fs.unlinkSync(tempLocalFilePath); } catch { }
+                                            }
+                                        }
+                                    }
+
+                                    if (mIdx < fileItem.mirrors.length - 1) {
+                                        console.log(`    🔄 Falling back to mirror ${mIdx + 2}/${fileItem.mirrors.length}...`);
+                                    }
                                 }
                             }
-                        }
 
-                        if (!dlResult || !downloadedFilePath) {
-                            throw lastDlError || new Error(`All ${fileItem.mirrors.length} mirror(s) failed for file: ${fileItem.name}`);
-                        }
-
-                        let validRomPath = downloadedFilePath;
-                        if (multiPartTempDir && fs.existsSync(multiPartTempDir)) {
-                            const isSwitch2Game = currentPlatform === 'Nintendo Switch 2';
-                            validRomPath = processAndValidateRomFile(downloadedFilePath, DEST_DIR, isSwitch2Game);
-                            try { fs.rmSync(multiPartTempDir, { recursive: true, force: true }); } catch { }
-                        }
-
-                        // Step C: Package & split into 2GB password-protected parts (.part1.rar, .part2.rar)
-                        console.log(`    🔒 Packaging clean ROM into RAR format with password '${ZIP_PASSWORD}'...`);
-                        const generatedParts = createProtectedParts(validRomPath, DEST_DIR, baseRarName, ZIP_PASSWORD, PART_SIZE_MB);
-                        console.log(`    📦 Generated ${generatedParts.length} part(s).`);
-
-                        // Clean up temporary downloaded/extracted source file
-                        if (fs.existsSync(validRomPath)) {
-                            try { fs.unlinkSync(validRomPath); } catch { }
-                        }
-
-                        // Step D: Upload all parts to the download host (FTP)
-                        for (let pIdx = 0; pIdx < generatedParts.length; pIdx++) {
-                            const part = generatedParts[pIdx];
-                            console.log(`    ☁️ Uploading Part ${part.partNumber}/${part.totalParts}: "${part.name}" (${formatBytes(part.size)})...`);
-
-                            const partUploadResult = await uploadFileToFtp(part.path, targetFtpFolder, part.name, { force: FORCE_REUPLOAD });
-
-                            if (!partUploadResult || !partUploadResult.public_url || !partUploadResult.public_url.startsWith('http')) {
-                                throw new Error(`Failed to obtain a valid public download link for part: ${part.name}`);
+                            if (!dlResult || !downloadedFilePath) {
+                                throw lastDlError || new Error(`All ${fileItem.mirrors.length} mirror(s) failed for file: ${fileItem.name}`);
                             }
 
-                            console.log(`    🎉 Part ${part.partNumber} Uploaded! Public Link: ${partUploadResult.public_url}`);
-
-                            let partTitle = baseDisplayTitle;
-                            if (part.totalParts > 1) {
-                                partTitle += ` (پارت ${part.partNumber} از ${part.totalParts})`;
+                            let validRomPath = downloadedFilePath;
+                            if (multiPartTempDir && fs.existsSync(multiPartTempDir)) {
+                                const isSwitch2Game = currentPlatform === 'Nintendo Switch 2';
+                                validRomPath = processAndValidateRomFile(downloadedFilePath, DEST_DIR, isSwitch2Game);
+                                try { fs.rmSync(multiPartTempDir, { recursive: true, force: true }); } catch { }
                             }
 
-                            uploadedFiles.push({
-                                file_type: fileTypeKey,
-                                title: part.name,
-                                file_name: part.name,
-                                display_title: partTitle,
-                                version: fileItem.version || 'v1.0.0',
-                                file_size: formatBytes(partUploadResult.size),
-                                file_format: part.format || 'RAR',
-                                password: ZIP_PASSWORD,
-                                part_number: part.partNumber,
-                                total_parts: part.totalParts,
-                                server_name: 'سرور اختصاصی دانلود مستقیم ninten2',
-                                download_url: partUploadResult.public_url,
-                                folder_path: targetFtpFolder,
-                            });
+                            // Step C: Package & split into 2GB password-protected parts (.part1.rar, .part2.rar)
+                            console.log(`    🔒 Packaging clean ROM into RAR format with password '${ZIP_PASSWORD}'...`);
+                            const generatedParts = createProtectedParts(validRomPath, DEST_DIR, baseRarName, ZIP_PASSWORD, PART_SIZE_MB);
+                            console.log(`    📦 Generated ${generatedParts.length} part(s).`);
 
-                            // Clean up local part file
-                            if (fs.existsSync(part.path)) {
-                                fs.unlinkSync(part.path);
+                            // Clean up temporary downloaded/extracted source file
+                            if (fs.existsSync(validRomPath)) {
+                                try { fs.unlinkSync(validRomPath); } catch { }
                             }
+
+                            // Step C: Upload all parts to AbreHamrahi Cloud
+                            for (let pIdx = 0; pIdx < generatedParts.length; pIdx++) {
+                                const part = generatedParts[pIdx];
+                                console.log(`    ☁️ Uploading Part ${part.partNumber}/${part.totalParts}: "${part.name}" (${formatBytes(part.size)})...`);
+
+                                let partUploadResult = null;
+                                if (!FORCE_REUPLOAD) {
+                                    const existingPart = await findExistingFileInHamrahi(currentAccessToken, folderId, [part.name], REFRESH_TOKEN);
+                                    if (existingPart && existingPart.size === part.size) {
+                                        partUploadResult = existingPart;
+                                        console.log(`    ⚡ Reusing existing verified part on cloud: ${part.name}`);
+                                    }
+                                }
+
+                                if (!partUploadResult) {
+                                    partUploadResult = await uploadFileToHamrahi(currentAccessToken, part.path, folderId, part.name, REFRESH_TOKEN);
+                                }
+
+                                if (!partUploadResult || !partUploadResult.public_url || !partUploadResult.public_url.startsWith('http')) {
+                                    throw new Error(`Failed to obtain a valid public download link for part: ${part.name}`);
+                                }
+
+                                console.log(`    🎉 Part ${part.partNumber} Uploaded! Public Link: ${partUploadResult.public_url}`);
+
+                                let partTitle = baseDisplayTitle;
+                                if (part.totalParts > 1) {
+                                    partTitle += ` (پارت ${part.partNumber} از ${part.totalParts})`;
+                                }
+
+                                uploadedFiles.push({
+                                    file_type: fileTypeKey,
+                                    title: part.name,
+                                    file_name: part.name,
+                                    display_title: partTitle,
+                                    version: fileItem.version || 'v1.0.0',
+                                    file_size: formatBytes(partUploadResult.size),
+                                    file_format: part.format || 'RAR',
+                                    password: ZIP_PASSWORD,
+                                    part_number: part.partNumber,
+                                    total_parts: part.totalParts,
+                                    server_name: 'سرور اختصاصی مستقیم ابر همراهی (نیم‌بها)',
+                                    download_url: partUploadResult.public_url,
+                                    folder_path: targetHamrahiFolder,
+                                    hamrahi_id: partUploadResult.id,
+                                });
+
+                                // Clean up local part file
+                                if (fs.existsSync(part.path)) {
+                                    fs.unlinkSync(part.path);
+                                }
+                            }
+                            console.log(`    🧹 Cleaned up temporary local part files.`);
+                            fileSuccess = true;
+                            break;
                         }
-                        console.log(`    🧹 Cleaned up temporary local part files.`);
-                        fileSuccess = true;
-                        break;
 
                     } catch (fileErr) {
                         lastFileError = fileErr;
