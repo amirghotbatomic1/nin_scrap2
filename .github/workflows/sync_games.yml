@@ -39,9 +39,9 @@ on:
           - 'Nintendo Switch 2'
           - 'Homebrew'
       ftp_concurrency:
-        description: '🚚 تعداد کانکشن همزمان FTP (پیش‌فرض: ۳)'
+        description: '🚚 تعداد کانکشن همزمان FTP/API (پیش‌فرض: ۸)'
         required: false
-        default: '3'
+        default: '8'
         type: string
       part_size_mb:
         description: '📦 حجم هر پارت به مگابایت (پیش‌فرض: ۲۰۴۸ یعنی ۲ گیگ)'
@@ -95,10 +95,6 @@ jobs:
           FTP_GAMES_REMOTE_DIR: ${{ secrets.FTP_GAMES_REMOTE_DIR }}
           FTP_GAMES_PUBLIC_URL: ${{ secrets.FTP_GAMES_PUBLIC_URL }}
           FTP_CONCURRENCY: ${{ secrets.FTP_CONCURRENCY }}
-          HOST_UPLOAD_URL: ${{ secrets.HOST_UPLOAD_URL }}
-          HOST_UPLOAD_TOKEN: ${{ secrets.HOST_UPLOAD_TOKEN }}
-          HOST_UPLOAD_CHUNK_MB: ${{ secrets.HOST_UPLOAD_CHUNK_MB }}
-          HOST_UPLOAD_CONCURRENCY: ${{ secrets.HOST_UPLOAD_CONCURRENCY }}
           RAW_FTP_CONCURRENCY: ${{ github.event.inputs.ftp_concurrency }}
           RAW_PART_SIZE_MB: ${{ github.event.inputs.part_size_mb }}
         run: |
