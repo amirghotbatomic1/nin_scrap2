@@ -9,9 +9,9 @@
  * 3. Downloads Base Game, Updates, DLCs via high-speed pipeline (aria2 / stream)
  * 4. Validates downloaded file (rejects HTML/403 error pages)
  * 5. Packages & splits into 2GB password-protected parts (.part1.rar, .part2.rar) if > 2GB
- * 6. Uploads all parts to AbreHamrahi Cloud with structured folders (Nintendo_Switch/<Game_Title>/...)
+ * 6. Uploads all parts to the shared hosting account over FTP with structured folders (Nintendo_Switch/<Game_Title>/...)
  * 7. Cleans up local files to preserve runner disk space
- * 8. Sends public Hamrahi links and part metadata back to website API (/api/v1/games/queue/complete)
+ * 8. Sends public download links and part metadata back to website API (/api/v1/games/queue/complete)
  */
 
 const https = require('https');
@@ -33,11 +33,12 @@ const {
 } = require('./nswpedia_scraper.cjs');
 
 const {
-    getAccessToken,
-    resolveFolderPath,
-    findExistingFileInHamrahi,
-    uploadFileToHamrahi
-} = require('./hamrahi_uploader.cjs');
+    hasFtpConfig,
+    checkFtpConnection,
+    remoteDirFor,
+    findExistingFile,
+    uploadFile
+} = require('./ftp_uploader.cjs');
 
 // Parse CLI flags
 const args = process.argv.slice(2);
@@ -56,7 +57,6 @@ if (rawSiteUrl && !rawSiteUrl.startsWith('http://') && !rawSiteUrl.startsWith('h
 }
 const API_BASE_URL = rawSiteUrl.replace(/\/$/, '');
 const SYNC_TOKEN = params['api-token'] || process.env.SYNC_API_TOKEN || '';
-const REFRESH_TOKEN = params['refresh-token'] || process.env.ABREHAMRAHI_REFRESH_TOKEN;
 const DEST_DIR = params['dest-dir'] || path.join(process.cwd(), 'downloads');
 const TARGET_SITE_URL = params['target-site-url'] || params['site-game-url'] || null;
 const SINGLE_URL = params['single-url'] || null;
@@ -69,7 +69,7 @@ const DIRECT_UPDATE_URL = params['direct-update-url'] || null;
 const DIRECT_DLC_URL = params['direct-dlc-url'] || null;
 const SYSTEM_PLATFORM = params['platform'] || params['system-platform'] || process.env.SYSTEM_PLATFORM || 'Nintendo Switch';
 const ZIP_PASSWORD = params['zip-password'] || process.env.ZIP_PASSWORD || '';
-const PART_SIZE_MB = parseInt(params['part-size-mb'] || '950', 10) || 950; // 950MB parts (AbreHamrahi storage safe limit)
+const PART_SIZE_MB = parseInt(params['part-size-mb'] || '2048', 10) || 2048; // 2GB parts for the FTP uploads
 const BATCH_LIMIT = parseInt(params['limit'] || '50', 10) || 50;
 const FORCE_REUPLOAD = params['force-reupload'] === true || params['force'] === true || process.env.FORCE_REUPLOAD === 'true';
 const MAX_RUN_MINUTES = parseInt(params['max-time-minutes'] || process.env.MAX_RUN_MINUTES || '180', 10) || 180; // Soft time limit in minutes
@@ -180,7 +180,7 @@ function parseBatchInput(rawText) {
 }
 
 /**
- * Package and split file into 2GB password-protected parts if file exceeds 2GB (PART_SIZE_MB)
+ * Package and split file into password-protected parts of PART_SIZE_MB (2GB) when the file is bigger
  * Returns array of part file objects: [{ path, name, partNumber, totalParts, size, format }]
  */
 function createProtectedParts(sourceFilePath, destDir, baseName, password = ZIP_PASSWORD, splitSizeMb = PART_SIZE_MB) {
@@ -208,7 +208,7 @@ function createProtectedParts(sourceFilePath, destDir, baseName, password = ZIP_
         try { fs.unlinkSync(path.join(destDir, ef)); } catch { }
     }
 
-    // Check if multi-part splitting is needed (> 2000MB)
+    // Check if multi-part splitting is needed (file bigger than PART_SIZE_MB)
     if (totalSize > splitSizeBytes && (hasRar || has7z || hasZip)) {
         console.log(`    📦 File size (${formatBytes(totalSize)}) exceeds ${splitSizeMb}MB -> Splitting into ${splitSizeMb}MB RAR parts (.part1.rar, .part2.rar)...`);
 
@@ -755,12 +755,12 @@ function cleanFolderName(title) {
 async function run() {
     console.log('===============================================================');
     console.log('🚀 Nintendo Switch Games Sync & Auto-Uploader Pipeline');
-    console.log(`📦 Multi-Part Splitting (RAR): ${PART_SIZE_MB} MB (2 GB) parts`);
+    console.log(`📦 Multi-Part Splitting (RAR): ${PART_SIZE_MB} MB (${(PART_SIZE_MB / 1024).toFixed(2)} GB) parts`);
     console.log('===============================================================');
     console.log(`🌐 Target Website API: ${API_BASE_URL}`);
 
-    if (!REFRESH_TOKEN) {
-        console.error('❌ Error: Missing ABREHAMRAHI_REFRESH_TOKEN environment variable.');
+    if (!hasFtpConfig()) {
+        console.error('❌ Error: Missing FTP_HOST / FTP_USER / FTP_PASSWORD environment variables.');
         process.exit(1);
     }
 
@@ -812,10 +812,15 @@ async function run() {
 
     console.log(`✨ Found ${queueItems.length} game(s) to process.\n`);
 
-    // 2. Authenticate with AbreHamrahi
-    console.log('🔑 Authenticating with AbreHamrahi Cloud Storage...');
-    const accessToken = await getAccessToken(REFRESH_TOKEN);
-    console.log('✅ AbreHamrahi authentication successful!\n');
+    // 2. Verify FTP access to the shared hosting account
+    console.log('🔑 Connecting to the shared host over FTP...');
+    try {
+        checkFtpConnection();
+    } catch (ftpErr) {
+        console.error(`❌ Error: ${ftpErr.message}`);
+        process.exit(1);
+    }
+    console.log('✅ FTP login to the shared host successful!\n');
 
     for (const item of queueItems) {
         console.log('---------------------------------------------------------------');
@@ -1131,7 +1136,7 @@ async function run() {
                 throw new Error('No downloadable direct ROM links found on the game page. Tip: If this site uses DataNodes or captcha, use --direct-rom-url with the final link after 1 click in browser.');
             }
 
-            console.log(`📦 Selected ${selectedFiles.length} file(s) for download & AbreHamrahi upload.`);
+            console.log(`📦 Selected ${selectedFiles.length} file(s) for download & host upload.`);
             for (const sf of selectedFiles) {
                 console.log(`    - ${sf.name} [${sf.type}]: ${sf.mirrors.length} mirror(s) available`);
             }
@@ -1157,7 +1162,7 @@ async function run() {
                 const baseRarName = generateRomFilename(gameData.title, fileItem, '.rar');
                 const cleanBaseName = baseRarName.replace(/\.(rar|zip|7z)$/i, '');
                 const subFolder = fileItem.type === 'Base Game' ? 'Base_Game' : (fileItem.type === 'Update' ? 'Updates' : 'DLC');
-                const targetHamrahiFolder = `${gameFolderName}/${subFolder}`;
+                const targetRemoteFolder = `${gameFolderName}/${subFolder}`;
 
                 let fileSuccess = false;
                 let lastFileError = null;
@@ -1169,13 +1174,9 @@ async function run() {
                             await new Promise(r => setTimeout(r, 4000));
                         }
 
-                        console.log(`    🔑 Refreshing AbreHamrahi access token...`);
-                        const currentAccessToken = await getAccessToken(REFRESH_TOKEN);
+                        console.log(`    ☁️ Target folder on shared host: "${remoteDirFor(targetRemoteFolder)}"...`);
 
-                        console.log(`    ☁️ Resolving AbreHamrahi folder: "${targetHamrahiFolder}"...`);
-                        const folderId = await resolveFolderPath(currentAccessToken, targetHamrahiFolder, REFRESH_TOKEN);
-
-                        // Candidate filenames to check in AbreHamrahi before downloading
+                        // Candidate filenames to check on the host before downloading
                         const candidateNames = [
                             baseRarName,
                             `${cleanBaseName}.part1.rar`,
@@ -1191,13 +1192,13 @@ async function run() {
                             `${cleanFolderName(gameData.title)}.rar`
                         ];
 
-                        // Check if file already exists in AbreHamrahi
+                        // Check if file already exists on the shared host
                         let existingCloudFile = null;
                         if (!FORCE_REUPLOAD) {
-                            console.log(`    🔍 Checking if file already exists on AbreHamrahi Cloud...`);
-                            existingCloudFile = await findExistingFileInHamrahi(currentAccessToken, folderId, candidateNames, REFRESH_TOKEN);
+                            console.log(`    🔍 Checking if file already exists on the shared host...`);
+                            existingCloudFile = findExistingFile(targetRemoteFolder, candidateNames);
                         } else {
-                            console.log(`    ⚡ [FORCE RE-UPLOAD] Skipping cloud cache check - will re-download, split into 950MB parts & re-upload.`);
+                            console.log(`    ⚡ [FORCE RE-UPLOAD] Skipping host cache check - will re-download, split into ${PART_SIZE_MB}MB parts & re-upload.`);
                         }
 
                         let fileTypeKey = 'base_game';
@@ -1234,10 +1235,9 @@ async function run() {
                                 password: ZIP_PASSWORD,
                                 part_number: 1,
                                 total_parts: 1,
-                                server_name: 'سرور اختصاصی مستقیم ابر همراهی (نیم‌بها)',
+                                server_name: 'دانلود مستقیم از هاست (FTP)',
                                 download_url: existingCloudFile.public_url,
-                                folder_path: targetHamrahiFolder,
-                                hamrahi_id: existingCloudFile.id,
+                                folder_path: targetRemoteFolder,
                             });
                             fileSuccess = true;
                             break;
@@ -1431,22 +1431,22 @@ async function run() {
                                 try { fs.unlinkSync(validRomPath); } catch { }
                             }
 
-                            // Step C: Upload all parts to AbreHamrahi Cloud
+                            // Step C: Upload all parts to the shared host over FTP
                             for (let pIdx = 0; pIdx < generatedParts.length; pIdx++) {
                                 const part = generatedParts[pIdx];
                                 console.log(`    ☁️ Uploading Part ${part.partNumber}/${part.totalParts}: "${part.name}" (${formatBytes(part.size)})...`);
 
                                 let partUploadResult = null;
                                 if (!FORCE_REUPLOAD) {
-                                    const existingPart = await findExistingFileInHamrahi(currentAccessToken, folderId, [part.name], REFRESH_TOKEN);
+                                    const existingPart = findExistingFile(targetRemoteFolder, [part.name]);
                                     if (existingPart && existingPart.size === part.size) {
                                         partUploadResult = existingPart;
-                                        console.log(`    ⚡ Reusing existing verified part on cloud: ${part.name}`);
+                                        console.log(`    ⚡ Reusing existing verified part on host: ${part.name}`);
                                     }
                                 }
 
                                 if (!partUploadResult) {
-                                    partUploadResult = await uploadFileToHamrahi(currentAccessToken, part.path, folderId, part.name, REFRESH_TOKEN);
+                                    partUploadResult = uploadFile(targetRemoteFolder, part.path, part.name);
                                 }
 
                                 if (!partUploadResult || !partUploadResult.public_url || !partUploadResult.public_url.startsWith('http')) {
@@ -1462,8 +1462,8 @@ async function run() {
 
                                 uploadedFiles.push({
                                     file_type: fileTypeKey,
-                                    title: part.name,
-                                    file_name: part.name,
+                                    title: partUploadResult.name,
+                                    file_name: partUploadResult.name,
                                     display_title: partTitle,
                                     version: fileItem.version || 'v1.0.0',
                                     file_size: formatBytes(partUploadResult.size),
@@ -1471,10 +1471,9 @@ async function run() {
                                     password: ZIP_PASSWORD,
                                     part_number: part.partNumber,
                                     total_parts: part.totalParts,
-                                    server_name: 'سرور اختصاصی مستقیم ابر همراهی (نیم‌بها)',
+                                    server_name: 'دانلود مستقیم از هاست (FTP)',
                                     download_url: partUploadResult.public_url,
-                                    folder_path: targetHamrahiFolder,
-                                    hamrahi_id: partUploadResult.id,
+                                    folder_path: targetRemoteFolder,
                                 });
 
                                 // Clean up local part file

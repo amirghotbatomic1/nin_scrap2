@@ -1,4 +1,4 @@
-name: 🎮 Switch Games to AbreHamrahi Sync Worker
+name: 🎮 Switch Games to Shared Host (FTP) Sync Worker
 
 on:
   schedule:
@@ -41,7 +41,7 @@ on:
 
 jobs:
   sync-games:
-    name: 🚀 Download Switch ROM & Upload to AbreHamrahi
+    name: 🚀 Download Switch ROM & Upload to Shared Host
     runs-on: ubuntu-latest
     timeout-minutes: 180
 
@@ -75,9 +75,15 @@ jobs:
         env:
           SITE_URL: ${{ vars.SITE_URL || secrets.SITE_URL }}
           SYNC_API_TOKEN: ${{ secrets.SYNC_API_TOKEN || vars.SYNC_API_TOKEN }}
-          ABREHAMRAHI_REFRESH_TOKEN: ${{ secrets.ABREHAMRAHI_REFRESH_TOKEN }}
           ZIP_PASSWORD: ${{ vars.ZIP_PASSWORD || secrets.ZIP_PASSWORD }}
           RAW_BATCH_INPUT: ${{ github.event.inputs.batch_games }}
+          FTP_HOST: ${{ secrets.FTP_HOST }}
+          FTP_USER: ${{ secrets.FTP_USER }}
+          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
+          FTP_PORT: ${{ secrets.FTP_PORT }}
+          FTP_SECURE: ${{ secrets.FTP_SECURE }}
+          FTP_GAMES_REMOTE_DIR: ${{ secrets.FTP_GAMES_REMOTE_DIR }}
+          FTP_GAMES_PUBLIC_URL: ${{ secrets.FTP_GAMES_PUBLIC_URL }}
         run: |
           CMD="node sync_games.cjs"
 
@@ -118,6 +124,6 @@ jobs:
       - name: 📋 Display Summary
         if: always()
         run: |
-          echo "### 🎮 انتقال بازی نینتندو سوییچ به ابر همراهی انجام شد!" >> $GITHUB_STEP_SUMMARY
+          echo "### 🎮 انتقال بازی نینتندو سوییچ به هاست دانلود (FTP) انجام شد!" >> $GITHUB_STEP_SUMMARY
           echo "- **زمان اجرا:** $(date -u)" >> $GITHUB_STEP_SUMMARY
           echo "- **وضعیت:** با موفقیت پردازش شد و لینک‌ها به سایت ارسال گردید." >> $GITHUB_STEP_SUMMARY
