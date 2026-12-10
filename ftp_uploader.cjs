@@ -264,6 +264,8 @@ async function uploadFile(folderPath, filePath, fileName, options = {}) {
     const localSize = fs.statSync(filePath).size;
     const maxAttempts = options.maxAttempts || FTP_MAX_ATTEMPTS;
 
+    console.log(`    📡 Sending "${targetName}" (${formatSize(localSize)}) to ${remoteDir} ...`);
+
     let lastError = null;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -329,7 +331,11 @@ async function uploadFiles(folderPath, files, options = {}) {
     console.log(`🚚 Uploading ${files.length} file(s) over ${concurrency} parallel FTP connection(s)${note}...`);
 
     if (files.length === 1 && requested > 1) {
-        console.log('    ℹ️ FTP cannot split a single file over several connections; only a chunked upload API can do that.');
+        console.log('    ℹ️ FTP uploads one file over one connection; to use more connections, split the game into more parts (smaller part_size_mb).');
+    }
+
+    if (FTP_SECURE) {
+        console.log('    ℹ️ FTPS encrypts every connection and a shared host often pays for it in CPU; if the host allows plain FTP, FTP_SECURE=false is usually faster.');
     }
 
     const results = new Array(files.length).fill(null);

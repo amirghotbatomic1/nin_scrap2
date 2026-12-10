@@ -9,8 +9,9 @@
  * 3. Downloads Base Game, Updates, DLCs via high-speed pipeline (aria2 / stream)
  * 4. Validates downloaded file (rejects HTML/403 error pages)
  * 5. Packages & splits into 2GB password-protected parts (.part1.rar, .part2.rar) if > 2GB
- * 6. Uploads all parts to the shared hosting account over FTP (several parts at once, one connection each)
- *    with structured folders (Nintendo_Switch/<Game_Title>/...)
+ * 6. Uploads all parts to the ParsPack cloud storage bucket (S3-compatible, several
+ *    parts at once, one connection each) with structured keys
+ *    (Nintendo_Switch/<Game_Title>/...)
  * 7. Cleans up local files to preserve runner disk space
  * 8. Sends public download links and part metadata back to website API (/api/v1/games/queue/complete)
  */
@@ -34,12 +35,12 @@ const {
 } = require('./nswpedia_scraper.cjs');
 
 const {
-    hasFtpConfig,
-    checkFtpConnection,
+    hasStorageConfig,
+    checkStorageConnection,
     remoteDirFor,
     findExistingFile,
-    uploadFiles: uploadFilesOverFtp
-} = require('./ftp_uploader.cjs');
+    uploadFiles: uploadFilesToBucket
+} = require('./parspack_uploader.cjs');
 
 // Parse CLI flags
 const args = process.argv.slice(2);
@@ -70,8 +71,11 @@ const DIRECT_UPDATE_URL = params['direct-update-url'] || null;
 const DIRECT_DLC_URL = params['direct-dlc-url'] || null;
 const SYSTEM_PLATFORM = params['platform'] || params['system-platform'] || process.env.SYSTEM_PLATFORM || 'Nintendo Switch';
 const ZIP_PASSWORD = params['zip-password'] || process.env.ZIP_PASSWORD || '';
-const PART_SIZE_MB = parseInt(params['part-size-mb'] || '2048', 10) || 2048; // 2GB parts for the FTP uploads
-const FTP_CONCURRENCY = Math.max(1, parseInt(params['ftp-concurrency'] || process.env.FTP_CONCURRENCY || '8', 10) || 8); // Parallel FTP/API connections
+const PART_SIZE_MB = parseInt(params['part-size-mb'] || '1024', 10) || 1024; // Smaller parts = more parallel uploads
+const UPLOAD_CONCURRENCY = Math.max(1, parseInt(
+    params['s3-concurrency'] || params['ftp-concurrency'] || process.env.PARSPACK_CONCURRENCY || process.env.FTP_CONCURRENCY || '8',
+    10
+) || 8); // Parallel S3 connections
 const BATCH_LIMIT = parseInt(params['limit'] || '50', 10) || 50;
 const FORCE_REUPLOAD = params['force-reupload'] === true || params['force'] === true || process.env.FORCE_REUPLOAD === 'true';
 const MAX_RUN_MINUTES = parseInt(params['max-time-minutes'] || process.env.MAX_RUN_MINUTES || '180', 10) || 180; // Soft time limit in minutes
@@ -182,7 +186,7 @@ function parseBatchInput(rawText) {
 }
 
 /**
- * Package and split file into password-protected parts of PART_SIZE_MB (2GB) when the file is bigger
+ * Package and split file into password-protected parts of PART_SIZE_MB when the file is bigger
  * Returns array of part file objects: [{ path, name, partNumber, totalParts, size, format }]
  */
 function createProtectedParts(sourceFilePath, destDir, baseName, password = ZIP_PASSWORD, splitSizeMb = PART_SIZE_MB) {
@@ -758,16 +762,16 @@ async function run() {
     console.log('===============================================================');
     console.log('🚀 Nintendo Switch Games Sync & Auto-Uploader Pipeline');
     console.log(`📦 Multi-Part Splitting (RAR): ${PART_SIZE_MB} MB (${(PART_SIZE_MB / 1024).toFixed(2)} GB) parts`);
-    console.log(`🚚 Parallel FTP uploads: ${FTP_CONCURRENCY} part(s) at the same time`);
+    console.log(`🚚 Parallel cloud uploads: ${UPLOAD_CONCURRENCY} part(s) at the same time`);
     console.log('===============================================================');
     console.log(`🌐 Target Website API: ${API_BASE_URL}`);
 
-    if (!hasFtpConfig()) {
-        console.error('❌ Error: configure FTP_HOST / FTP_USER / FTP_PASSWORD for the shared host.');
+    if (!hasStorageConfig()) {
+        console.error('❌ Error: configure PARSPACK_ACCESS_KEY / PARSPACK_SECRET_KEY (plus PARSPACK_ENDPOINT / PARSPACK_BUCKET).');
         process.exit(1);
     }
 
-    console.log('📡 Upload backend: FTP (one connection per file)');
+    console.log('📡 Upload backend: ParsPack cloud storage (S3-compatible)');
 
     if (!fs.existsSync(DEST_DIR)) {
         fs.mkdirSync(DEST_DIR, { recursive: true });
@@ -817,16 +821,16 @@ async function run() {
 
     console.log(`✨ Found ${queueItems.length} game(s) to process.\n`);
 
-    // 2. Verify access to the shared hosting account (FTP is also used to look for files already uploaded)
-    if (hasFtpConfig()) {
-        console.log('🔑 Connecting to the shared host over FTP...');
+    // 2. Verify access to the bucket (also used to look for files already uploaded)
+    if (hasStorageConfig()) {
+        console.log('🔑 Connecting to the ParsPack bucket...');
         try {
-            checkFtpConnection();
-        } catch (ftpErr) {
-            console.error(`❌ Error: ${ftpErr.message}`);
+            checkStorageConnection();
+        } catch (storageErr) {
+            console.error(`❌ Error: ${storageErr.message}`);
             process.exit(1);
         }
-        console.log('✅ FTP login to the shared host successful!\n');
+        console.log('✅ ParsPack bucket access verified!\n');
     }
 
     for (const item of queueItems) {
@@ -1181,7 +1185,7 @@ async function run() {
                             await new Promise(r => setTimeout(r, 4000));
                         }
 
-                        console.log(`    ☁️ Target folder on shared host: "${remoteDirFor(targetRemoteFolder)}"...`);
+                        console.log(`    ☁️ Target key prefix in the bucket: "${remoteDirFor(targetRemoteFolder)}"...`);
 
                         // Candidate filenames to check on the host before downloading
                         const candidateNames = [
@@ -1199,13 +1203,13 @@ async function run() {
                             `${cleanFolderName(gameData.title)}.rar`
                         ];
 
-                        // Check if file already exists on the shared host
+                        // Check if the file already exists in the bucket
                         let existingCloudFile = null;
                         if (!FORCE_REUPLOAD) {
-                            console.log(`    🔍 Checking if file already exists on the shared host...`);
+                            console.log(`    🔍 Checking if the file already exists in the bucket...`);
                             existingCloudFile = findExistingFile(targetRemoteFolder, candidateNames);
                         } else {
-                            console.log(`    ⚡ [FORCE RE-UPLOAD] Skipping host cache check - will re-download, split into ${PART_SIZE_MB}MB parts & re-upload.`);
+                            console.log(`    ⚡ [FORCE RE-UPLOAD] Skipping bucket cache check - will re-download, split into ${PART_SIZE_MB}MB parts & re-upload.`);
                         }
 
                         let fileTypeKey = 'base_game';
@@ -1242,7 +1246,7 @@ async function run() {
                                 password: ZIP_PASSWORD,
                                 part_number: 1,
                                 total_parts: 1,
-                                server_name: 'دانلود مستقیم از هاست (FTP)',
+                                server_name: 'دانلود مستقیم (فضای ابری پارس‌پک)',
                                 download_url: existingCloudFile.public_url,
                                 folder_path: targetRemoteFolder,
                             });
@@ -1438,15 +1442,15 @@ async function run() {
                                 try { fs.unlinkSync(validRomPath); } catch { }
                             }
 
-                            // Step C: Upload all parts to the shared host (parallel)
+                            // Step C: Upload all parts to the bucket (parallel)
                             const partsPlan = generatedParts.map(part => ({ part, existing: null, result: null }));
 
-                            if (!FORCE_REUPLOAD && hasFtpConfig()) {
+                            if (!FORCE_REUPLOAD && hasStorageConfig()) {
                                 for (const entry of partsPlan) {
                                     const existingPart = findExistingFile(targetRemoteFolder, [entry.part.name]);
                                     if (existingPart && existingPart.size === entry.part.size) {
                                         entry.existing = existingPart;
-                                        console.log(`    ⚡ Reusing existing verified part on host: ${entry.part.name}`);
+                                        console.log(`    ⚡ Reusing existing verified part in the bucket: ${entry.part.name}`);
                                     }
                                 }
                             }
@@ -1457,10 +1461,10 @@ async function run() {
                             }
 
                             if (pendingParts.length > 0) {
-                                const uploadOutcome = await uploadFilesOverFtp(
+                                const uploadOutcome = await uploadFilesToBucket(
                                     targetRemoteFolder,
                                     pendingParts.map(entry => ({ path: entry.part.path, name: entry.part.name })),
-                                    { concurrency: FTP_CONCURRENCY }
+                                    { concurrency: UPLOAD_CONCURRENCY }
                                 );
 
                                 if (uploadOutcome.failures.length > 0) {
@@ -1497,7 +1501,7 @@ async function run() {
                                     password: ZIP_PASSWORD,
                                     part_number: part.partNumber,
                                     total_parts: part.totalParts,
-                                    server_name: 'دانلود مستقیم از هاست (FTP)',
+                                    server_name: 'دانلود مستقیم (فضای ابری پارس‌پک)',
                                     download_url: partUploadResult.public_url,
                                     folder_path: targetRemoteFolder,
                                 });

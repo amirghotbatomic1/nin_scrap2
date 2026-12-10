@@ -1,4 +1,4 @@
-name: 🎮 Switch Games to Shared Host (FTP) Sync Worker
+name: 🎮 Switch Games to ParsPack Cloud Sync Worker
 
 on:
   schedule:
@@ -38,20 +38,25 @@ on:
           - 'Nintendo Switch'
           - 'Nintendo Switch 2'
           - 'Homebrew'
-      ftp_concurrency:
-        description: '🚚 تعداد کانکشن همزمان FTP/API (پیش‌فرض: ۸)'
+      s3_concurrency:
+        description: '🚚 تعداد کانکشن همزمان آپلود به فضای ابری (پیش‌فرض: ۸)'
         required: false
         default: '8'
         type: string
       part_size_mb:
-        description: '📦 حجم هر پارت به مگابایت (پیش‌فرض: ۲۰۴۸ یعنی ۲ گیگ)'
+        description: '📦 حجم هر پارت به مگابایت (پیش‌فرض: ۱۰۲۴) — پارت کوچک‌تر = آپلود موازی بیشتر و سریع‌تر، ولی لینک‌های بیشتر'
         required: false
-        default: '2048'
+        default: '1024'
+        type: string
+      speed_test:
+        description: '📶 فقط تست سرعت آپلود به فضای ابری با این حجم (مگابایت، مثلاً 32) — هیچ بازی دانلود/آپلود نمی‌شود'
+        required: false
+        default: ''
         type: string
 
 jobs:
   sync-games:
-    name: 🚀 Download Switch ROM & Upload to Shared Host
+    name: 🚀 Download Switch ROM & Upload to ParsPack Cloud
     runs-on: ubuntu-latest
     timeout-minutes: 180
 
@@ -87,17 +92,26 @@ jobs:
           SYNC_API_TOKEN: ${{ secrets.SYNC_API_TOKEN || vars.SYNC_API_TOKEN }}
           ZIP_PASSWORD: ${{ vars.ZIP_PASSWORD || secrets.ZIP_PASSWORD }}
           RAW_BATCH_INPUT: ${{ github.event.inputs.batch_games }}
-          FTP_HOST: ${{ secrets.FTP_HOST }}
-          FTP_USER: ${{ secrets.FTP_USER }}
-          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
-          FTP_PORT: ${{ secrets.FTP_PORT }}
-          FTP_SECURE: ${{ secrets.FTP_SECURE }}
-          FTP_GAMES_REMOTE_DIR: ${{ secrets.FTP_GAMES_REMOTE_DIR }}
-          FTP_GAMES_PUBLIC_URL: ${{ secrets.FTP_GAMES_PUBLIC_URL }}
-          FTP_CONCURRENCY: ${{ secrets.FTP_CONCURRENCY }}
-          RAW_FTP_CONCURRENCY: ${{ github.event.inputs.ftp_concurrency }}
+          PARSPACK_ENDPOINT: ${{ secrets.PARSPACK_ENDPOINT || vars.PARSPACK_ENDPOINT || 'https://c718510.parspack.net' }}
+          PARSPACK_BUCKET: ${{ secrets.PARSPACK_BUCKET || vars.PARSPACK_BUCKET || 'c718510' }}
+          PARSPACK_ACCESS_KEY: ${{ secrets.PARSPACK_ACCESS_KEY }}
+          PARSPACK_SECRET_KEY: ${{ secrets.PARSPACK_SECRET_KEY }}
+          PARSPACK_REGION: ${{ secrets.PARSPACK_REGION || vars.PARSPACK_REGION || 'us-east-1' }}
+          PARSPACK_PREFIX: ${{ secrets.PARSPACK_PREFIX || vars.PARSPACK_PREFIX || 'downloads/games' }}
+          PARSPACK_PUBLIC_BASE_URL: ${{ secrets.PARSPACK_PUBLIC_BASE_URL || vars.PARSPACK_PUBLIC_BASE_URL }}
+          PARSPACK_URL_MODE: ${{ vars.PARSPACK_URL_MODE || 'auto' }}
+          PARSPACK_PRESIGN_EXPIRES: ${{ vars.PARSPACK_PRESIGN_EXPIRES || '604800' }}
+          PARSPACK_CONCURRENCY: ${{ secrets.PARSPACK_CONCURRENCY || vars.PARSPACK_CONCURRENCY }}
+          RAW_FTP_CONCURRENCY: ${{ github.event.inputs.s3_concurrency }}
           RAW_PART_SIZE_MB: ${{ github.event.inputs.part_size_mb }}
+          RAW_SPEED_TEST_MB: ${{ github.event.inputs.speed_test }}
         run: |
+          if [ -n "$RAW_SPEED_TEST_MB" ]; then
+            echo "📶 Upload speed test only, ${RAW_SPEED_TEST_MB} MB per connection..."
+            node parspack_speedtest.cjs --size-mb "$RAW_SPEED_TEST_MB"
+            exit 0
+          fi
+
           CMD="node sync_games.cjs"
 
           if [ -n "$RAW_BATCH_INPUT" ]; then
@@ -132,7 +146,7 @@ jobs:
           fi
 
           if [ -n "$RAW_FTP_CONCURRENCY" ]; then
-            CMD="$CMD --ftp-concurrency \"$RAW_FTP_CONCURRENCY\""
+            CMD="$CMD --s3-concurrency \"$RAW_FTP_CONCURRENCY\""
           fi
 
           if [ -n "$RAW_PART_SIZE_MB" ]; then
@@ -145,6 +159,6 @@ jobs:
       - name: 📋 Display Summary
         if: always()
         run: |
-          echo "### 🎮 انتقال بازی نینتندو سوییچ به هاست دانلود (FTP) انجام شد!" >> $GITHUB_STEP_SUMMARY
+          echo "### 🎮 انتقال بازی نینتندو سوییچ به فضای ابری پارس‌پک انجام شد!" >> $GITHUB_STEP_SUMMARY
           echo "- **زمان اجرا:** $(date -u)" >> $GITHUB_STEP_SUMMARY
           echo "- **وضعیت:** با موفقیت پردازش شد و لینک‌ها به سایت ارسال گردید." >> $GITHUB_STEP_SUMMARY
