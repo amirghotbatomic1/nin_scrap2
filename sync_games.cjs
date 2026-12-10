@@ -777,6 +777,7 @@ async function run() {
         console.log('⚡ Upload backend: chunked PHP API on the host (one file over several connections)');
     } else {
         console.log('📡 Upload backend: FTP (one connection per file)');
+        console.log('   ℹ️ To spread a single part over several connections, deploy host-upload-api and set HOST_UPLOAD_URL / HOST_UPLOAD_TOKEN.');
     }
 
     if (!fs.existsSync(DEST_DIR)) {

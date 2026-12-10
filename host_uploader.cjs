@@ -126,6 +126,12 @@ function requestJson(action, body = null, { method = 'POST', query = {}, retries
         const retryable = !error.statusCode || error.statusCode >= 500 || error.statusCode === 429;
 
         if (!retryable || attemptNumber >= retries) {
+            if (error.statusCode === 401) {
+                error.message += ' (HOST_UPLOAD_TOKEN does not match the token in config.php on the host)';
+            } else if (error.statusCode === 503) {
+                error.message += ` (open ${API_URL}?action=config with the same token to see what the host resolved)`;
+            }
+
             throw error;
         }
 

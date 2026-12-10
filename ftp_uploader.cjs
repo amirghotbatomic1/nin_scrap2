@@ -320,12 +320,21 @@ async function uploadFiles(folderPath, files, options = {}) {
         return { results: [], failures: [] };
     }
 
-    const concurrency = Math.max(1, Math.min(options.concurrency || FTP_CONCURRENCY, files.length));
+    const requested = options.concurrency || FTP_CONCURRENCY;
+    const concurrency = Math.max(1, Math.min(requested, files.length));
+
+    // FTP sends one file over one connection, so parallel connections need several files
+    const note = concurrency < requested ? ` (limited to ${concurrency} by the number of files to upload)` : '';
+
+    console.log(`🚚 Uploading ${files.length} file(s) over ${concurrency} parallel FTP connection(s)${note}...`);
+
+    if (files.length === 1 && requested > 1) {
+        console.log('    ℹ️ FTP cannot split a single file over several connections; only a chunked upload API can do that.');
+    }
+
     const results = new Array(files.length).fill(null);
     const failures = [];
     let cursor = 0;
-
-    console.log(`🚚 Uploading ${files.length} file(s) over ${concurrency} parallel FTP connection(s)...`);
 
     const worker = async () => {
         while (true) {
