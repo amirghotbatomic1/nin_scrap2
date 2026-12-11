@@ -1,26 +1,31 @@
 #!/usr/bin/env node
 
 /**
- * Shared-Host FTP Uploader
+ * Download-Host FTP Uploader
  *
- * Replaces the AbreHamrahi cloud uploader for ROM archives: files go straight to
- * the shared hosting account over FTP/FTPS and their public URL is built from the
- * same folder structure that is uploaded.
+ * Uploads ROM archives straight to your own download host over FTP/FTPS and
+ * builds their public URL from the same folder structure that is uploaded.
  *
  * Uses the `curl` binary that every GitHub Actions runner already ships with, so
  * no extra npm dependency is needed.
  *
  * Environment:
- *   FTP_HOST                FTP server (e.g. ftp.ninten2.ir)
+ *   FTP_HOST                FTP server of your download host (e.g. ftp.yourdomain.ir)
  *   FTP_USER                FTP username
  *   FTP_PASSWORD            FTP password
  *   FTP_PORT                FTP port (default 21)
  *   FTP_SECURE              true to use FTPS (default false)
- *   FTP_GAMES_REMOTE_DIR    Folder that holds the ROM files (default public_html/downloads/games)
- *   FTP_GAMES_PUBLIC_URL    Public base URL of that folder (default {SITE_URL}/downloads/games)
+ *   FTP_GAMES_REMOTE_DIR    Folder on the host that holds the ROM files, relative to the FTP root
+ *                           (default public_html/downloads/games). If the FTP account is already
+ *                           chrooted inside the download folder, set it to e.g. "games" or leave empty.
+ *   FTP_GAMES_PUBLIC_URL    REQUIRED. Public base URL of that folder
+ *                           (e.g. https://dl.yourdomain.ir/games). Without it the links would be
+ *                           built from SITE_URL, which points at the blog, not the download host.
  *   FTP_MAX_ATTEMPTS        Upload attempts per file (default 3)
  *   FTP_CONCURRENCY         Files uploaded at the same time, one connection each (default 3).
  *                           Up to what the host allows; if it closes extra connections, lower it.
+ *   FTP_DISABLE_EPSV        true if the host's passive mode needs extended passive turned off
+ *   FTP_ACTIVE              true to force active mode (only when passive is blocked by a firewall)
  */
 
 const { spawn, spawnSync } = require('child_process');
@@ -31,15 +36,20 @@ const FTP_HOST = (process.env.FTP_HOST || '').trim();
 const FTP_USER = (process.env.FTP_USER || '').trim();
 const FTP_PASSWORD = process.env.FTP_PASSWORD || '';
 const FTP_PORT = parseInt(process.env.FTP_PORT || '21', 10) || 21;
-const FTP_GAMES_REMOTE_DIR = (process.env.FTP_GAMES_REMOTE_DIR || 'public_html/downloads/games')
-    .replace(/^\/+|\/+$/g, '');
+// An explicitly empty FTP_GAMES_REMOTE_DIR means "the FTP account is already chrooted
+// inside the download folder"; an unset variable keeps the classic cPanel layout.
+const FTP_GAMES_REMOTE_DIR = (
+    process.env.FTP_GAMES_REMOTE_DIR === undefined
+        ? 'public_html/downloads/games'
+        : process.env.FTP_GAMES_REMOTE_DIR
+).trim().replace(/^\/+|\/+$/g, '');
 const FTP_GAMES_PUBLIC_URL = (process.env.FTP_GAMES_PUBLIC_URL || '').replace(/\/+$/g, '');
 const FTP_SECURE = /^(1|true|yes)$/i.test(process.env.FTP_SECURE || 'false');
+const FTP_DISABLE_EPSV = /^(1|true|yes)$/i.test(process.env.FTP_DISABLE_EPSV || 'false');
+const FTP_ACTIVE = /^(1|true|yes)$/i.test(process.env.FTP_ACTIVE || 'false');
 const FTP_MAX_ATTEMPTS = parseInt(process.env.FTP_MAX_ATTEMPTS || '3', 10) || 3;
 // How many files are uploaded at the same time, each over its own FTP connection
 const FTP_CONCURRENCY = Math.max(1, parseInt(process.env.FTP_CONCURRENCY || '3', 10) || 3);
-
-const SITE_URL = (process.env.SITE_URL || process.env.APP_URL || '').replace(/\/+$/g, '');
 
 // Listing of a remote folder is cached for the run, and dropped after an upload
 const remoteListingCache = new Map();
@@ -64,11 +74,14 @@ function formatSize(bytes) {
 
 function publicBaseUrl() {
     if (FTP_GAMES_PUBLIC_URL) return FTP_GAMES_PUBLIC_URL;
-    if (!SITE_URL) {
-        throw new Error('Missing SITE_URL or FTP_GAMES_PUBLIC_URL: cannot build the public download URL.');
-    }
-    const relativePath = FTP_GAMES_REMOTE_DIR.replace(/^public_html\/?/, '');
-    return `${SITE_URL}/${relativePath}`.replace(/\/+$/g, '');
+
+    // The download host is a different server from the blog, so the public base
+    // URL must be given explicitly; building it from SITE_URL would produce links
+    // that point at the blog instead of the download host.
+    throw new Error(
+        'Missing FTP_GAMES_PUBLIC_URL: set it to the public base URL of the download folder on your own host ' +
+        '(e.g. https://dl.yourdomain.ir/games).'
+    );
 }
 
 function encodePathSegments(folderPath) {
@@ -135,6 +148,10 @@ function curlBaseArgs() {
         '--retry-delay', '5'
     ];
     if (FTP_SECURE) args.push('--ssl-reqd');
+    // Some hosts advertise a broken extended-passive mode; plain PASV is then the only way
+    if (FTP_DISABLE_EPSV) args.push('--disable-epsv');
+    // Only for hosts behind a firewall that blocks passive data connections
+    if (FTP_ACTIVE) args.push('--ftp-port', '-');
     return args;
 }
 
@@ -153,14 +170,24 @@ function runCurl(args) {
 }
 
 /**
- * Verify that the FTP credentials work (and fail fast before downloading anything).
+ * Verify that the FTP credentials work and that the destination is fully
+ * configured (fails fast before anything is downloaded).
  */
 function checkFtpConnection() {
     assertFtpConfig();
+
+    // Fail early when the public base URL is missing: links would otherwise be
+    // built at upload time, after hours of downloading and packaging.
+    const baseUrl = publicBaseUrl();
+
     const scheme = FTP_SECURE ? 'ftps' : 'ftp';
     try {
         const listing = runCurl([...curlBaseArgs(), '--list-only', `${scheme}://${FTP_HOST}:${FTP_PORT}/`]);
-        return listing.split(/\r?\n/).filter(Boolean).length;
+        const entries = listing.split(/\r?\n/).filter(Boolean).length;
+        console.log(`    🖥️ Host: ${FTP_HOST}:${FTP_PORT}${FTP_SECURE ? ' (FTPS)' : ''}`);
+        console.log(`    📁 Remote folder: ${FTP_GAMES_REMOTE_DIR || '(FTP root)'}`);
+        console.log(`    🔗 Public base URL: ${baseUrl}`);
+        return entries;
     } catch (err) {
         throw new Error(`FTP login failed for ${FTP_USER}@${FTP_HOST}:${FTP_PORT} (${err.message})`);
     }
@@ -264,8 +291,6 @@ async function uploadFile(folderPath, filePath, fileName, options = {}) {
     const localSize = fs.statSync(filePath).size;
     const maxAttempts = options.maxAttempts || FTP_MAX_ATTEMPTS;
 
-    console.log(`    📡 Sending "${targetName}" (${formatSize(localSize)}) to ${remoteDir} ...`);
-
     let lastError = null;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -331,11 +356,7 @@ async function uploadFiles(folderPath, files, options = {}) {
     console.log(`🚚 Uploading ${files.length} file(s) over ${concurrency} parallel FTP connection(s)${note}...`);
 
     if (files.length === 1 && requested > 1) {
-        console.log('    ℹ️ FTP uploads one file over one connection; to use more connections, split the game into more parts (smaller part_size_mb).');
-    }
-
-    if (FTP_SECURE) {
-        console.log('    ℹ️ FTPS encrypts every connection and a shared host often pays for it in CPU; if the host allows plain FTP, FTP_SECURE=false is usually faster.');
+        console.log('    ℹ️ FTP cannot split a single file over several connections; only a chunked upload API can do that.');
     }
 
     const results = new Array(files.length).fill(null);

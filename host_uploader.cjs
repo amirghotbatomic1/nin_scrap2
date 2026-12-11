@@ -30,20 +30,9 @@ const CONCURRENCY = Math.max(1, parseInt(process.env.HOST_UPLOAD_CONCURRENCY || 
 const RETRIES = Math.max(1, parseInt(process.env.HOST_UPLOAD_RETRIES || '3', 10) || 3);
 const REQUEST_TIMEOUT_MS = 120000;
 
-// One agent per concurrency level: an agent with fewer sockets would queue the
-// chunk requests instead of sending them at the same time.
-const agents = new Map();
-
-function agentFor(concurrency) {
-    const sockets = Math.max(1, concurrency) + 1;
-
-    if (!agents.has(sockets)) {
-        const Agent = API_URL.startsWith('https:') ? https.Agent : http.Agent;
-        agents.set(sockets, new Agent({ keepAlive: true, maxSockets: sockets }));
-    }
-
-    return agents.get(sockets);
-}
+const keepAliveAgent = API_URL.startsWith('https:')
+    ? new https.Agent({ keepAlive: true, maxSockets: Math.max(CONCURRENCY + 1, 4) })
+    : new http.Agent({ keepAlive: true, maxSockets: Math.max(CONCURRENCY + 1, 4) });
 
 /**
  * True when the API URL and its token are both configured.
@@ -63,14 +52,14 @@ function actionUrl(action, query = {}) {
     return url;
 }
 
-function requestOptions(url, method, concurrency = CONCURRENCY) {
+function requestOptions(url, method) {
     return {
         protocol: url.protocol,
         hostname: url.hostname,
         port: url.port || (url.protocol === 'https:' ? 443 : 80),
         path: url.pathname + url.search,
         method,
-        agent: agentFor(concurrency),
+        agent: keepAliveAgent,
         headers: {
             'X-Upload-Token': API_TOKEN,
             'Accept': 'application/json',
@@ -82,12 +71,12 @@ function requestOptions(url, method, concurrency = CONCURRENCY) {
 /**
  * Send a JSON request to the API and resolve with the decoded answer.
  */
-function requestJson(action, body = null, { method = 'POST', query = {}, retries = RETRIES, concurrency = CONCURRENCY } = {}) {
+function requestJson(action, body = null, { method = 'POST', query = {}, retries = RETRIES } = {}) {
     const url = actionUrl(action, query);
 
     const attempt = (attemptNumber) => new Promise((resolve, reject) => {
         const payload = body === null ? null : Buffer.from(JSON.stringify(body), 'utf8');
-        const options = requestOptions(url, method, concurrency);
+        const options = requestOptions(url, method);
 
         if (payload) {
             options.headers['Content-Type'] = 'application/json';
@@ -137,12 +126,6 @@ function requestJson(action, body = null, { method = 'POST', query = {}, retries
         const retryable = !error.statusCode || error.statusCode >= 500 || error.statusCode === 429;
 
         if (!retryable || attemptNumber >= retries) {
-            if (error.statusCode === 401) {
-                error.message += ' (HOST_UPLOAD_TOKEN does not match the token in config.php on the host)';
-            } else if (error.statusCode === 503) {
-                error.message += ` (open ${API_URL}?action=config with the same token to see what the host resolved)`;
-            }
-
             throw error;
         }
 
@@ -157,11 +140,11 @@ function requestJson(action, body = null, { method = 'POST', query = {}, retries
 /**
  * Send one chunk (a byte range of the file) over its own connection.
  */
-function sendChunk(uploadId, index, filePath, start, length, { retries = RETRIES, concurrency = CONCURRENCY } = {}) {
+function sendChunk(uploadId, index, filePath, start, length, { retries = RETRIES } = {}) {
     const url = actionUrl('chunk', { id: uploadId, index });
 
     const attempt = (attemptNumber) => new Promise((resolve, reject) => {
-        const options = requestOptions(url, 'PUT', concurrency);
+        const options = requestOptions(url, 'PUT');
         options.headers['Content-Type'] = 'application/octet-stream';
         options.headers['Content-Length'] = length;
 
@@ -253,39 +236,23 @@ async function uploadFile(folderPath, filePath, fileName, options = {}) {
     });
 
     const uploadId = init.id;
-
-    // The host tells which chunks it is still missing (a new upload: all of them)
-    const queue = Array.isArray(init.missing) && init.missing.length > 0
-        ? init.missing.slice()
-        : Array.from({ length: totalChunks }, (_, index) => index);
-    const done0 = totalChunks - queue.length;
-
-    let done = done0;
-    let lastReport = done;
-    let inFlight = 0;
-    let peakInFlight = 0;
-    let chunkMillis = 0;
+    let next = Number.isInteger(init.next) ? init.next : 0;
+    let cursor = next;
+    let done = next;
+    let lastReport = 0;
 
     const worker = async () => {
-        while (queue.length > 0) {
-            const index = queue.shift();
+        while (true) {
+            const index = cursor++;
+
+            if (index >= totalChunks) {
+                return;
+            }
 
             const start = index * chunkBytes;
             const length = Math.min(chunkBytes, size - start);
 
-            const chunkStartedAt = Date.now();
-            inFlight += 1;
-            peakInFlight = Math.max(peakInFlight, inFlight);
-
-            try {
-                await sendChunk(uploadId, index, filePath, start, length, {
-                    retries: options.retries || RETRIES,
-                    concurrency
-                });
-            } finally {
-                inFlight -= 1;
-                chunkMillis += Date.now() - chunkStartedAt;
-            }
+            await sendChunk(uploadId, index, filePath, start, length, { retries: options.retries || RETRIES });
 
             done += 1;
 
@@ -293,8 +260,7 @@ async function uploadFile(folderPath, filePath, fileName, options = {}) {
                 lastReport = done;
                 const sentBytes = Math.min(done * chunkBytes, size);
                 const seconds = Math.max(1, (Date.now() - startTime) / 1000);
-                const perChunk = (chunkMillis / done / 1000).toFixed(1);
-                console.log(`    📤 ${name}: ${done}/${totalChunks} chunk(s), ${formatSize(sentBytes)} sent, ~ ${formatSize(sentBytes / seconds)}/s, ${inFlight} in flight, ${perChunk}s per chunk`);
+                console.log(`    📤 ${name}: ${done}/${totalChunks} chunk(s), ${formatSize(sentBytes)} sent, ~ ${formatSize(sentBytes / seconds)}/s`);
             }
         }
     };
@@ -308,9 +274,7 @@ async function uploadFile(folderPath, filePath, fileName, options = {}) {
         }
 
         const seconds = Math.max(1, (Date.now() - startTime) / 1000);
-        const perChunk = (chunkMillis / Math.max(done, 1) / 1000).toFixed(1);
         console.log(`    ✅ Uploaded "${completed.name}" (${formatSize(completed.size)}) in ${seconds.toFixed(1)}s ~ ${formatSize(size / seconds)}/s`);
-        console.log(`    📈 ${totalChunks} chunk(s) of ${formatSize(chunkBytes)}, up to ${peakInFlight} at the same time, ${perChunk}s per chunk`);
 
         return {
             name: completed.name,
