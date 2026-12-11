@@ -71,7 +71,6 @@ const DIRECT_DLC_URL = params['direct-dlc-url'] || null;
 const SYSTEM_PLATFORM = params['platform'] || params['system-platform'] || process.env.SYSTEM_PLATFORM || 'Nintendo Switch';
 const ZIP_PASSWORD = params['zip-password'] || process.env.ZIP_PASSWORD || '';
 const PART_SIZE_MB = parseInt(params['part-size-mb'] || '2048', 10) || 2048; // 2GB parts for the FTP uploads
-const FTP_CONCURRENCY = Math.max(1, parseInt(params['ftp-concurrency'] || process.env.FTP_CONCURRENCY || '3', 10) || 3); // Parallel FTP connections
 const BATCH_LIMIT = parseInt(params['limit'] || '50', 10) || 50;
 const FORCE_REUPLOAD = params['force-reupload'] === true || params['force'] === true || process.env.FORCE_REUPLOAD === 'true';
 const MAX_RUN_MINUTES = parseInt(params['max-time-minutes'] || process.env.MAX_RUN_MINUTES || '180', 10) || 180; // Soft time limit in minutes
@@ -758,7 +757,6 @@ async function run() {
     console.log('===============================================================');
     console.log('🚀 Nintendo Switch Games Sync & Auto-Uploader Pipeline');
     console.log(`📦 Multi-Part Splitting (RAR): ${PART_SIZE_MB} MB (${(PART_SIZE_MB / 1024).toFixed(2)} GB) parts`);
-    console.log(`🚚 Parallel FTP uploads: ${FTP_CONCURRENCY} file(s) at once, one connection each`);
     console.log('===============================================================');
     console.log(`🌐 Target Website API: ${API_BASE_URL}`);
 
@@ -1457,8 +1455,7 @@ async function run() {
                             if (pendingParts.length > 0) {
                                 const uploadOutcome = await uploadFilesOverFtp(
                                     targetRemoteFolder,
-                                    pendingParts.map(entry => ({ path: entry.part.path, name: entry.part.name })),
-                                    { concurrency: FTP_CONCURRENCY }
+                                    pendingParts.map(entry => ({ path: entry.part.path, name: entry.part.name }))
                                 );
 
                                 if (uploadOutcome.failures.length > 0) {

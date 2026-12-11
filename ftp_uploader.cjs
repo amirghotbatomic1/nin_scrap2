@@ -22,8 +22,6 @@
  *                           (e.g. https://dl.yourdomain.ir/games). Without it the links would be
  *                           built from SITE_URL, which points at the blog, not the download host.
  *   FTP_MAX_ATTEMPTS        Upload attempts per file (default 3)
- *   FTP_CONCURRENCY         Files uploaded at the same time, one connection each (default 3).
- *                           Up to what the host allows; if it closes extra connections, lower it.
  *   FTP_DISABLE_EPSV        true if the host's passive mode needs extended passive turned off
  *   FTP_ACTIVE              true to force active mode (only when passive is blocked by a firewall)
  */
@@ -48,8 +46,6 @@ const FTP_SECURE = /^(1|true|yes)$/i.test(process.env.FTP_SECURE || 'false');
 const FTP_DISABLE_EPSV = /^(1|true|yes)$/i.test(process.env.FTP_DISABLE_EPSV || 'false');
 const FTP_ACTIVE = /^(1|true|yes)$/i.test(process.env.FTP_ACTIVE || 'false');
 const FTP_MAX_ATTEMPTS = parseInt(process.env.FTP_MAX_ATTEMPTS || '3', 10) || 3;
-// How many files are uploaded at the same time, each over its own FTP connection
-const FTP_CONCURRENCY = Math.max(1, parseInt(process.env.FTP_CONCURRENCY || '3', 10) || 3);
 
 // Listing of a remote folder is cached for the run, and dropped after an upload
 const remoteListingCache = new Map();
@@ -335,9 +331,7 @@ async function uploadFile(folderPath, filePath, fileName, options = {}) {
 }
 
 /**
- * Upload several files at the same time, each over its own FTP connection.
- * Plain FTP uploads a single file over a single TCP stream, so the extra speed
- * comes from sending different parts (or games) in parallel.
+ * Upload files one after another, each over a single FTP connection.
  * Returns { results, failures } with results in the same order as `files`.
  */
 async function uploadFiles(folderPath, files, options = {}) {
@@ -347,40 +341,22 @@ async function uploadFiles(folderPath, files, options = {}) {
         return { results: [], failures: [] };
     }
 
-    const requested = options.concurrency || FTP_CONCURRENCY;
-    const concurrency = Math.max(1, Math.min(requested, files.length));
-
-    // FTP sends one file over one connection, so parallel connections need several files
-    const note = concurrency < requested ? ` (limited to ${concurrency} by the number of files to upload)` : '';
-
-    console.log(`🚚 Uploading ${files.length} file(s) over ${concurrency} parallel FTP connection(s)${note}...`);
-
-    if (files.length === 1 && requested > 1) {
-        console.log('    ℹ️ FTP cannot split a single file over several connections; only a chunked upload API can do that.');
-    }
+    console.log(`🚚 Uploading ${files.length} file(s) over FTP...`);
 
     const results = new Array(files.length).fill(null);
     const failures = [];
-    let cursor = 0;
 
-    const worker = async () => {
-        while (true) {
-            const index = cursor++;
-            if (index >= files.length) return;
+    for (let index = 0; index < files.length; index++) {
+        const file = files[index];
+        const label = file.name || path.basename(file.path);
 
-            const file = files[index];
-            const label = file.name || path.basename(file.path);
-
-            try {
-                results[index] = await uploadFile(folderPath, file.path, file.name, options);
-            } catch (err) {
-                console.error(`    ❌ Upload failed for "${label}": ${err.message}`);
-                failures.push({ index, name: label, error: err });
-            }
+        try {
+            results[index] = await uploadFile(folderPath, file.path, file.name, options);
+        } catch (err) {
+            console.error(`    ❌ Upload failed for "${label}": ${err.message}`);
+            failures.push({ index, name: label, error: err });
         }
-    };
-
-    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    }
 
     return { results, failures };
 }
