@@ -1,17 +1,17 @@
 #!/usr/bin/env node
 
 /**
- * 🎮 Nintendo Switch Emulators Auto-Sync & AbreHamrahi Cloud Uploader
- * 
+ * 🎮 Nintendo Switch Emulators Auto-Sync & Own Download Host (FTP) Uploader
+ *
  * Flow:
  * 1. Fetches current Switch emulators and releases from website API (/api/v1/emulators/sync/list).
- * 2. Authenticates with AbreHamrahi Cloud Storage using REFRESH_TOKEN.
- * 3. Resolves/creates target folders: Nintendo_Switch/Emulators/<Emulator_Name>/
- * 4. Checks if the file is already uploaded to AbreHamrahi (Instant Cache Hit).
- * 5. If not uploaded: Downloads the official binary via high-speed aria2 / stream download.
- * 6. Uploads the file to AbreHamrahi in parallel chunks.
- * 7. Obtains the direct public download link from AbreHamrahi (Domestic / Half-price Iran CDN).
- * 8. Updates the website database (/api/v1/emulators/sync/save-release) with the AbreHamrahi link!
+ * 2. Checks the FTP download host (FTP_HOST / FTP_USER / FTP_PASSWORD).
+ * 3. Target folders on the host: <FTP_EMULATORS_REMOTE_DIR>/Nintendo_Switch/Emulators/<Emulator_Name>/
+ * 4. Checks if the file is already on the host (instant cache hit, verified by size).
+ * 5. If not uploaded: Downloads the official binary via high-speed aria2 / curl.
+ * 6. Uploads the file to the host over a single FTP connection.
+ * 7. Builds the public download link from FTP_EMULATORS_PUBLIC_URL.
+ * 8. Updates the website database (/api/v1/emulators/sync/save-release) with the host link.
  * 9. Cleans up local disk space.
  */
 
@@ -22,26 +22,30 @@ const path = require('path');
 const { execSync } = require('child_process');
 
 const {
-    getAccessToken,
-    resolveFolderPath,
-    findExistingFileInHamrahi,
-    uploadFileToHamrahi
-} = require('./hamrahi_uploader.cjs');
+    checkFtpConnection,
+    findExistingFile,
+    uploadFile,
+    hasFtpConfig
+} = require('./ftp_emulator_uploader.cjs');
 
-// Parse CLI flags
+// Parse CLI flags (supports both --key value and --key=value)
 const args = process.argv.slice(2);
 const params = {};
 for (let i = 0; i < args.length; i++) {
-    if (args[i].startsWith('--')) {
-        const key = args[i].substring(2);
+    if (!args[i].startsWith('--')) continue;
+
+    const raw = args[i].substring(2);
+    if (raw.includes('=')) {
+        const eq = raw.indexOf('=');
+        params[raw.substring(0, eq)] = raw.substring(eq + 1);
+    } else {
         const val = args[i + 1] && !args[i + 1].startsWith('--') ? args[++i] : true;
-        params[key] = val;
+        params[raw] = val;
     }
 }
 
 const API_BASE_URL = (params['api-url'] || process.env.SITE_URL || process.env.APP_URL || '').replace(/\/$/, '');
 const SYNC_TOKEN = params['api-token'] || process.env.SYNC_API_TOKEN || '';
-const REFRESH_TOKEN = params['refresh-token'] || process.env.ABREHAMRAHI_REFRESH_TOKEN;
 const DEST_DIR = params['dest-dir'] || path.join(process.cwd(), 'downloads_emulators');
 const SINGLE_SLUG = params['single-slug'] || null;
 
@@ -105,7 +109,7 @@ function requestSite(endpoint, method = 'GET', data = null) {
             method: method,
             headers: {
                 'Accept': 'application/json',
-                'User-Agent': 'Emulator-AbreHamrahi-Sync/1.0',
+                'User-Agent': 'Emulator-Host-Sync/2.0',
                 'X-SYNC-TOKEN': SYNC_TOKEN,
                 ...(bodyString ? {
                     'Content-Type': 'application/json',
@@ -211,20 +215,20 @@ async function downloadFileToDisk(url, destPath) {
  */
 async function main() {
     console.log('===========================================================');
-    console.log('🎮 Nintendo Switch Emulators to AbreHamrahi Sync');
+    console.log('🎮 Nintendo Switch Emulators to Own Download Host (FTP)');
     console.log('===========================================================');
 
-    if (!REFRESH_TOKEN) {
-        console.error('❌ Error: Missing ABREHAMRAHI_REFRESH_TOKEN. Set env variable or pass --refresh-token');
+    if (!hasFtpConfig()) {
+        console.error('❌ Error: Missing FTP_HOST / FTP_USER / FTP_PASSWORD environment variables.');
         process.exit(1);
     }
 
     console.log(`🌐 Website URL: ${API_BASE_URL}`);
 
-    // 1. Authenticate with AbreHamrahi
-    console.log('🔑 Authenticating with AbreHamrahi Cloud...');
-    const accessToken = await getAccessToken(REFRESH_TOKEN);
-    console.log('✅ AbreHamrahi authenticated successfully.');
+    // 1. Verify the FTP destination before downloading anything
+    console.log('🔑 Checking FTP connection to the download host...');
+    checkFtpConnection();
+    console.log('✅ FTP connection OK.');
 
     // 2. Fetch active emulators list from site
     console.log('📡 Fetching emulators list from website API...');
@@ -309,8 +313,7 @@ async function main() {
         console.log(`-----------------------------------------------------------`);
 
         const folderPath = `Nintendo_Switch/Emulators/${emu.name.replace(/[^a-zA-Z0-9_\-]/g, '_')}`;
-        console.log(`📂 Resolving AbreHamrahi folder: "${folderPath}"...`);
-        const folderId = await resolveFolderPath(accessToken, folderPath, REFRESH_TOKEN);
+        console.log(`📂 Target host folder: "${folderPath}"`);
 
         const releases = (emu.releases && emu.releases.length > 0) ? emu.releases : (DEFAULT_RELEASES_BY_SLUG[emu.slug] || []);
 
@@ -323,22 +326,22 @@ async function main() {
 
             console.log(`\n   📦 Target: ${fileName} [${platform} - ${arch}]`);
 
-            // Check if existing file is already on AbreHamrahi
+            // Check if existing file is already on the download host
             let finalPublicUrl = null;
             let fileSizeStr = rel.file_size;
             let fileSizeBytes = null;
 
-            // Step 1: Check cache in AbreHamrahi folder
-            const existingInHamrahi = await findExistingFileInHamrahi(accessToken, folderId, [fileName], REFRESH_TOKEN);
+            // Step 1: Check cache in the host folder
+            const existingOnHost = findExistingFile(folderPath, [fileName]);
 
-            if (existingInHamrahi && (fileName.includes('keys') || existingInHamrahi.size >= 1048576)) {
-                console.log(`   ⚡ [CACHE HIT] Valid file already exists in AbreHamrahi! (${formatBytes(existingInHamrahi.size)})`);
-                finalPublicUrl = existingInHamrahi.public_url;
-                fileSizeBytes = existingInHamrahi.size;
+            if (existingOnHost && (fileName.includes('keys') || existingOnHost.size >= 1048576)) {
+                console.log(`   ⚡ [CACHE HIT] Valid file already exists on host! (${formatBytes(existingOnHost.size)})`);
+                finalPublicUrl = existingOnHost.public_url;
+                fileSizeBytes = existingOnHost.size;
                 fileSizeStr = formatBytes(fileSizeBytes);
             } else {
-                if (existingInHamrahi) {
-                    console.log(`   ⚠️ Existing file in AbreHamrahi is corrupted/invalid size (${formatBytes(existingInHamrahi.size)}). Overwriting with clean binary...`);
+                if (existingOnHost) {
+                    console.log(`   ⚠️ Existing file on host is corrupted/invalid size (${formatBytes(existingOnHost.size)}). Overwriting with clean binary...`);
                 }
 
                 // Step 2: Download the file locally using verified OFFICIAL_FALLBACK_URLS
@@ -368,19 +371,15 @@ async function main() {
                         throw new Error(`Downloaded file "${fileName}" is invalid/corrupted size (${fileSizeStr}). Expected full binary archive, got HTML error page.`);
                     }
 
-                    console.log(`   📦 Local file ready (${fileSizeStr}) -> Uploading to AbreHamrahi...`);
+                    console.log(`   📦 Local file ready (${fileSizeStr}) -> Uploading to host over FTP...`);
 
-                    // Step 3: Upload to AbreHamrahi Cloud
-                    const uploadResult = await uploadFileToHamrahi(
-                        accessToken,
-                        localFilePath,
-                        folderId,
-                        fileName,
-                        REFRESH_TOKEN
-                    );
+                    // Step 3: Upload to the download host
+                    const uploadResult = await uploadFile(folderPath, localFilePath, fileName);
 
                     finalPublicUrl = uploadResult.public_url;
-                    console.log(`   🎉 Uploaded successfully to AbreHamrahi!`);
+                    fileSizeBytes = uploadResult.size;
+                    fileSizeStr = formatBytes(uploadResult.size);
+                    console.log(`   🎉 Uploaded successfully to host!`);
                 } catch (upErr) {
                     console.error(`   ❌ Failed processing ${fileName}: ${upErr.message}`);
                     continue;
@@ -392,7 +391,7 @@ async function main() {
                 }
             }
 
-            console.log(`   🔗 AbreHamrahi Public Link: ${finalPublicUrl}`);
+            console.log(`   🔗 Host Public Link: ${finalPublicUrl}`);
 
             // Step 4: Save link to website database
             console.log(`   💾 Updating release link in website database...`);
@@ -409,7 +408,7 @@ async function main() {
                 });
 
                 if (saveRes.status === 200) {
-                    console.log(`   ✅ Database updated: ${emu.name} [${platform}] is now pointing to AbreHamrahi!`);
+                    console.log(`   ✅ Database updated: ${emu.name} [${platform}] is now pointing to the download host!`);
                     summaryResults.push({
                         emulator: emu.name,
                         platform: platform,
@@ -427,25 +426,25 @@ async function main() {
     }
 
     console.log('\n===========================================================');
-    console.log('🎉 ALL SWITCH EMULATORS SYNCED TO ABREHAMRAHI!');
+    console.log('🎉 ALL SWITCH EMULATORS SYNCED TO YOUR OWN DOWNLOAD HOST!');
     console.log('===========================================================');
     console.table(summaryResults.map(r => ({
         'شبیه‌ساز': r.emulator,
         'پلتفرم': r.platform,
         'فایل': r.fileName,
         'حجم': r.fileSize,
-        'لینک ابر همراهی': r.url.substring(0, 40) + '...'
+        'لینک هاست دانلود': r.url.length > 45 ? r.url.substring(0, 42) + '...' : r.url
     })));
 
     // Set GitHub step summary if running in GitHub Actions
     if (process.env.GITHUB_STEP_SUMMARY) {
-        let md = `### 🎮 انتقال شبیه‌سازهای نینتندو سوییچ به ابر همراهی\n\n`;
+        let md = `### 🎮 انتقال شبیه‌سازهای نینتندو سوییچ به هاست دانلود\n\n`;
         md += `| شبیه‌ساز | پلتفرم | نام فایل | حجم | وضعیت |\n`;
         md += `| :--- | :--- | :--- | :--- | :--- |\n`;
         for (const item of summaryResults) {
-            md += `| **${item.emulator}** | \`${item.platform}\` | ${item.fileName} | ${item.fileSize} | [لینک نیم‌بها](${item.url}) |\n`;
+            md += `| **${item.emulator}** | \`${item.platform}\` | ${item.fileName} | ${item.fileSize} | [لینک دانلود](${item.url}) |\n`;
         }
-        md += `\n*تمامی لینک‌ها در پایگاه داده سایت ثبت و کاربران مستقیماً با سرورهای پرسرعت داخلی ایران دانلود خواهند کرد.*\n`;
+        md += `\n*تمامی لینک‌ها در پایگاه داده سایت ثبت شدند و فایل‌ها روی هاست دانلود اختصاصی قرار دارند.*\n`;
         fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md);
     }
 }
