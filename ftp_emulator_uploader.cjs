@@ -53,14 +53,19 @@ const FTP_USER = firstEnv('FTP_USER', 'FTP_USERNAME', 'FTP_LOGIN', 'FTP_ACCOUNT'
 // Never trim a password: leading/trailing spaces can be part of it
 const FTP_PASSWORD = firstEnv('FTP_PASSWORD', 'FTP_PASS', 'FTP_PWD', 'FTP_SECRET');
 const FTP_PORT = parseInt(firstEnv('FTP_PORT') || '21', 10) || 21;
-// An explicitly empty FTP_EMULATORS_REMOTE_DIR means "the FTP account is already chrooted
-// inside the download folder"; an unset variable keeps the classic cPanel layout.
-const REMOTE_DIR_RAW = process.env.FTP_EMULATORS_REMOTE_DIR !== undefined
-    ? process.env.FTP_EMULATORS_REMOTE_DIR
-    : process.env.FTP_REMOTE_DIR;
-const FTP_EMULATORS_REMOTE_DIR = (
-    REMOTE_DIR_RAW === undefined ? 'public_html/downloads' : REMOTE_DIR_RAW
-).trim().replace(/^\/+|\/+$/g, '');
+
+// Same names the YouTube video worker (worker.py) already uses, so the secrets that
+// are configured for videos work here without adding anything new:
+//   FTP_REMOTE_DIR  e.g. public_html/downloads   (or public_html/uploads/videos)
+//   FTP_PUBLIC_URL  e.g. https://ninten2dl.ir/downloads
+// Emulator-only overrides (FTP_EMULATORS_*) win when they are set.
+// Setting FTP_EMULATORS_REMOTE_DIR=/ means "the FTP account is already chrooted".
+const REMOTE_DIR_RAW = firstEnv(
+    'FTP_EMULATORS_REMOTE_DIR',
+    'FTP_REMOTE_DIR',
+    'public_html/downloads'
+);
+const FTP_EMULATORS_REMOTE_DIR = REMOTE_DIR_RAW.trim().replace(/^\/+|\/+$/g, '');
 const FTP_EMULATORS_PUBLIC_URL = firstEnv(
     'FTP_EMULATORS_PUBLIC_URL',
     'FTP_PUBLIC_URL',
@@ -116,12 +121,20 @@ function formatSize(bytes) {
 function publicBaseUrl() {
     if (FTP_EMULATORS_PUBLIC_URL) return FTP_EMULATORS_PUBLIC_URL;
 
-    // The download host is a different server from the blog, so the public base
-    // URL must be given explicitly; building it from SITE_URL would produce links
-    // that point at the blog instead of the download host.
+    // Same fallback as worker.py: drop the leading public_html from the remote dir
+    // and append the rest to SITE_URL (public_html/downloads -> {SITE_URL}/downloads).
+    const siteUrl = firstEnv('SITE_URL', 'APP_URL').trim().replace(/\/+$/g, '');
+    if (siteUrl) {
+        const relative = FTP_EMULATORS_REMOTE_DIR
+            .replace(/^public_html\/?/i, '')
+            .replace(/^\/+|\/+$/g, '');
+        const encoded = encodePathSegments(relative);
+        return encoded ? `${siteUrl}/${encoded}` : siteUrl;
+    }
+
     throw new Error(
-        'Missing FTP_EMULATORS_PUBLIC_URL: set it to the public base URL of the download folder on your own host ' +
-        '(e.g. https://ninten2dl.ir/downloads).'
+        'Missing FTP_PUBLIC_URL (or FTP_EMULATORS_PUBLIC_URL / SITE_URL): set it to the public base URL ' +
+        'of the download folder on your host (e.g. https://ninten2dl.ir/downloads).'
     );
 }
 
