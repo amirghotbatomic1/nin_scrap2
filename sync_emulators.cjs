@@ -24,8 +24,7 @@ const { execSync } = require('child_process');
 const {
     checkFtpConnection,
     findExistingFile,
-    uploadFile,
-    hasFtpConfig
+    uploadFile
 } = require('./ftp_emulator_uploader.cjs');
 
 // Parse CLI flags (supports both --key value and --key=value)
@@ -218,16 +217,16 @@ async function main() {
     console.log('🎮 Nintendo Switch Emulators to Own Download Host (FTP)');
     console.log('===========================================================');
 
-    if (!hasFtpConfig()) {
-        console.error('❌ Error: Missing FTP_HOST / FTP_USER / FTP_PASSWORD environment variables.');
-        process.exit(1);
-    }
-
     console.log(`🌐 Website URL: ${API_BASE_URL}`);
 
     // 1. Verify the FTP destination before downloading anything
     console.log('🔑 Checking FTP connection to the download host...');
-    checkFtpConnection();
+    try {
+        checkFtpConnection();
+    } catch (err) {
+        console.error(`❌ ${err.message}`);
+        process.exit(1);
+    }
     console.log('✅ FTP connection OK.');
 
     // 2. Fetch active emulators list from site

@@ -26,8 +26,7 @@ const {
     remoteFileSize,
     publicUrlFor,
     remoteDirFor,
-    formatSize,
-    hasFtpConfig
+    formatSize
 } = require('./ftp_emulator_uploader.cjs');
 
 // Parse CLI flags (supports both --key value and --key=value)
@@ -50,11 +49,6 @@ const API_BASE_URL = (params['api-url'] || process.env.SITE_URL || process.env.A
 const SYNC_TOKEN = params['api-token'] || process.env.SYNC_API_TOKEN || '';
 const DRY_RUN = params['dry-run'] === true;
 const MAX_DEPTH = parseInt(params['max-depth'] || '4', 10) || 4;
-
-if (!hasFtpConfig()) {
-    console.error('❌ Error: Missing FTP_HOST / FTP_USER / FTP_PASSWORD env variables.');
-    process.exit(1);
-}
 
 function requestSite(endpoint, method = 'GET', data = null) {
     return new Promise((resolve, reject) => {
@@ -140,7 +134,12 @@ async function main() {
     console.log('===========================================================\n');
 
     console.log('🔑 Checking FTP connection to the download host...');
-    checkFtpConnection();
+    try {
+        checkFtpConnection();
+    } catch (err) {
+        console.error(`❌ ${err.message}`);
+        process.exit(1);
+    }
     console.log('✅ FTP connection OK!\n');
 
     console.log('📡 Fetching list of emulators from website...');

@@ -36,22 +36,40 @@ const { spawn, spawnSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 
-const FTP_HOST = (process.env.FTP_HOST || '').trim();
-const FTP_USER = (process.env.FTP_USER || '').trim();
-const FTP_PASSWORD = process.env.FTP_PASSWORD || '';
-const FTP_PORT = parseInt(process.env.FTP_PORT || '21', 10) || 21;
+/**
+ * First non-empty environment variable among the accepted names, so the job works
+ * whether the secret was named FTP_HOST or FTP_SERVER (same for user/password).
+ */
+function firstEnv(...names) {
+    for (const name of names) {
+        const value = process.env[name];
+        if (value !== undefined && String(value).trim() !== '') return String(value);
+    }
+    return '';
+}
+
+const FTP_HOST = firstEnv('FTP_HOST', 'FTP_SERVER', 'FTP_HOSTNAME', 'FTP_ADDRESS').trim();
+const FTP_USER = firstEnv('FTP_USER', 'FTP_USERNAME', 'FTP_LOGIN', 'FTP_ACCOUNT').trim();
+// Never trim a password: leading/trailing spaces can be part of it
+const FTP_PASSWORD = firstEnv('FTP_PASSWORD', 'FTP_PASS', 'FTP_PWD', 'FTP_SECRET');
+const FTP_PORT = parseInt(firstEnv('FTP_PORT') || '21', 10) || 21;
 // An explicitly empty FTP_EMULATORS_REMOTE_DIR means "the FTP account is already chrooted
 // inside the download folder"; an unset variable keeps the classic cPanel layout.
+const REMOTE_DIR_RAW = process.env.FTP_EMULATORS_REMOTE_DIR !== undefined
+    ? process.env.FTP_EMULATORS_REMOTE_DIR
+    : process.env.FTP_REMOTE_DIR;
 const FTP_EMULATORS_REMOTE_DIR = (
-    process.env.FTP_EMULATORS_REMOTE_DIR === undefined
-        ? 'public_html/downloads'
-        : process.env.FTP_EMULATORS_REMOTE_DIR
+    REMOTE_DIR_RAW === undefined ? 'public_html/downloads' : REMOTE_DIR_RAW
 ).trim().replace(/^\/+|\/+$/g, '');
-const FTP_EMULATORS_PUBLIC_URL = (process.env.FTP_EMULATORS_PUBLIC_URL || '').replace(/\/+$/g, '');
-const FTP_SECURE = /^(1|true|yes)$/i.test(process.env.FTP_SECURE || 'false');
-const FTP_DISABLE_EPSV = /^(1|true|yes)$/i.test(process.env.FTP_DISABLE_EPSV || 'false');
-const FTP_ACTIVE = /^(1|true|yes)$/i.test(process.env.FTP_ACTIVE || 'false');
-const FTP_MAX_ATTEMPTS = parseInt(process.env.FTP_MAX_ATTEMPTS || '3', 10) || 3;
+const FTP_EMULATORS_PUBLIC_URL = firstEnv(
+    'FTP_EMULATORS_PUBLIC_URL',
+    'FTP_PUBLIC_URL',
+    'FTP_DOWNLOAD_PUBLIC_URL'
+).trim().replace(/\/+$/g, '');
+const FTP_SECURE = /^(1|true|yes)$/i.test(firstEnv('FTP_SECURE') || 'false');
+const FTP_DISABLE_EPSV = /^(1|true|yes)$/i.test(firstEnv('FTP_DISABLE_EPSV') || 'false');
+const FTP_ACTIVE = /^(1|true|yes)$/i.test(firstEnv('FTP_ACTIVE') || 'false');
+const FTP_MAX_ATTEMPTS = parseInt(firstEnv('FTP_MAX_ATTEMPTS') || '3', 10) || 3;
 
 // Listing of a remote folder is cached for the run, and dropped after an upload/delete
 const remoteListingCache = new Map();
@@ -60,10 +78,31 @@ function hasFtpConfig() {
     return Boolean(FTP_HOST && FTP_USER && FTP_PASSWORD);
 }
 
+/**
+ * Names of the FTP-related environment variables that the process can actually see.
+ * Used in error messages so a missing secret is obvious from the log.
+ */
+function visibleFtpEnvNames() {
+    return Object.keys(process.env)
+        .filter(name => /^FTP/i.test(name))
+        .sort();
+}
+
 function assertFtpConfig() {
-    if (!hasFtpConfig()) {
-        throw new Error('Missing FTP_HOST / FTP_USER / FTP_PASSWORD environment variables.');
-    }
+    if (hasFtpConfig()) return;
+
+    const missing = [];
+    if (!FTP_HOST) missing.push('FTP_HOST (or FTP_SERVER)');
+    if (!FTP_USER) missing.push('FTP_USER (or FTP_USERNAME)');
+    if (!FTP_PASSWORD) missing.push('FTP_PASSWORD (or FTP_PASS)');
+
+    const visible = visibleFtpEnvNames();
+    throw new Error(
+        `Missing FTP credentials: ${missing.join(', ')}.\n` +
+        `   FTP_* variables this process can see: ${visible.length ? visible.join(', ') : '(none)'}.\n` +
+        `   In GitHub Actions this means the secret was not passed to the step's env: block, ` +
+        `or it lives in an Environment that the job does not declare.`
+    );
 }
 
 function formatSize(bytes) {
@@ -183,6 +222,7 @@ function checkFtpConnection() {
         const listing = runCurl([...curlBaseArgs(), '--list-only', `${scheme}://${FTP_HOST}:${FTP_PORT}/`]);
         const entries = listing.split(/\r?\n/).filter(Boolean).length;
         console.log(`    🖥️ Host: ${FTP_HOST}:${FTP_PORT}${FTP_SECURE ? ' (FTPS)' : ''}`);
+        console.log(`    👤 User: ${FTP_USER}`);
         console.log(`    📁 Remote folder: ${FTP_EMULATORS_REMOTE_DIR || '(FTP root)'}`);
         console.log(`    🔗 Public base URL: ${baseUrl}`);
         return entries;
@@ -465,6 +505,7 @@ function sleep(ms) {
 module.exports = {
     hasFtpConfig,
     assertFtpConfig,
+    visibleFtpEnvNames,
     formatSize,
     toRemoteName,
     publicBaseUrl,

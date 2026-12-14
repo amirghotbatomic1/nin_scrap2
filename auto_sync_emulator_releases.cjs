@@ -39,8 +39,7 @@ const {
     deleteRemoteFolder,
     remoteDirFor,
     publicUrlFor,
-    formatSize,
-    hasFtpConfig
+    formatSize
 } = require('./ftp_emulator_uploader.cjs');
 
 // Parse CLI Flags (supports both --key value and --key=value)
@@ -430,12 +429,13 @@ async function main() {
     console.log('===========================================================');
 
     if (!DRY_RUN) {
-        if (!hasFtpConfig()) {
-            console.error('❌ Error: Missing FTP_HOST / FTP_USER / FTP_PASSWORD.');
+        console.log('🔑 Checking FTP connection to the download host...');
+        try {
+            checkFtpConnection();
+        } catch (err) {
+            console.error(`❌ ${err.message}`);
             process.exit(1);
         }
-        console.log('🔑 Checking FTP connection to the download host...');
-        checkFtpConnection();
         console.log('✅ FTP connection OK.\n');
     }
 
