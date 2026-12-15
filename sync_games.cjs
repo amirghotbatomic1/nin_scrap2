@@ -183,13 +183,31 @@ function parseBatchInput(rawText) {
  * Package and split file into 2GB password-protected parts if file exceeds 2GB (PART_SIZE_MB)
  * Returns array of part file objects: [{ path, name, partNumber, totalParts, size, format }]
  */
+/**
+ * Recursively compute the total size of a directory (for package payloads)
+ */
+function getDirSize(dirPath) {
+    let total = 0;
+    const walk = (dir) => {
+        for (const f of fs.readdirSync(dir)) {
+            const fp = path.join(dir, f);
+            const st = fs.statSync(fp);
+            if (st.isDirectory()) walk(fp);
+            else total += st.size;
+        }
+    };
+    walk(dirPath);
+    return total;
+}
+
 function createProtectedParts(sourceFilePath, destDir, baseName, password = ZIP_PASSWORD, splitSizeMb = PART_SIZE_MB) {
     if (!fs.existsSync(sourceFilePath)) {
         throw new Error(`Source file not found: ${sourceFilePath}`);
     }
 
-    const stats = fs.statSync(sourceFilePath);
-    const totalSize = stats.size;
+    const srcStats = fs.statSync(sourceFilePath);
+    const isDirSource = srcStats.isDirectory();
+    const totalSize = isDirSource ? getDirSize(sourceFilePath) : srcStats.size;
     const splitSizeBytes = splitSizeMb * 1024 * 1024;
     const cleanBaseName = sanitizeFilename(baseName.replace(/\.(rar|zip|7z|nsp|xci)$/i, ''));
 
@@ -269,8 +287,10 @@ function createProtectedParts(sourceFilePath, destDir, baseName, password = ZIP_
             // Fallback 7z
             const outputBase = path.join(destDir, `${cleanBaseName}.7z`);
             const passArg = password ? `-p"${password}"` : '';
-            const cmd = `7z a -v${splitSizeMb}m -mx=0 -mmt=on ${passArg} "${outputBase}" "${sourceFilePath}"`.trim();
-            execSync(cmd, { stdio: 'inherit' });
+            // For directory sources, run from inside the dir with "." so archive root = package contents
+            const sourceArg = isDirSource ? '.' : `"${sourceFilePath}"`;
+            const cmd = `7z a -v${splitSizeMb}m -mx=0 -mmt=on ${passArg} "${outputBase}" ${sourceArg}`.trim();
+            execSync(cmd, { stdio: 'inherit', cwd: isDirSource ? sourceFilePath : undefined });
 
             const createdFiles = fs.readdirSync(destDir)
                 .filter(f => f.startsWith(`${cleanBaseName}.7z.`))
@@ -311,8 +331,9 @@ function createProtectedParts(sourceFilePath, destDir, baseName, password = ZIP_
         } else if (has7z) {
             const outputZip = path.join(destDir, `${cleanBaseName}.zip`);
             const passArg = password ? `-p"${password}"` : '';
-            const cmd = `7z a -tzip -mx=0 -mmt=on ${passArg} "${outputZip}" "${sourceFilePath}"`.trim();
-            execSync(cmd, { stdio: 'ignore' });
+            const sourceArg = isDirSource ? '.' : `"${sourceFilePath}"`;
+            const cmd = `7z a -tzip -mx=0 -mmt=on ${passArg} "${outputZip}" ${sourceArg}`.trim();
+            execSync(cmd, { stdio: 'ignore', cwd: isDirSource ? sourceFilePath : undefined });
             const outStats = fs.statSync(outputZip);
             parts.push({
                 path: outputZip,
@@ -324,10 +345,10 @@ function createProtectedParts(sourceFilePath, destDir, baseName, password = ZIP_
             });
         } else if (hasZip) {
             const outputZip = path.join(destDir, `${cleanBaseName}.zip`);
-            const sourceDir = path.dirname(sourceFilePath);
-            const sourceBase = path.basename(sourceFilePath);
+            const sourceDir = isDirSource ? sourceFilePath : path.dirname(sourceFilePath);
+            const sourceBase = isDirSource ? '.' : path.basename(sourceFilePath);
             const passArg = password ? `-P "${password}"` : '';
-            const cmd = `cd "${sourceDir}" && zip -q -0 ${passArg} "${outputZip}" "${sourceBase}"`.trim();
+            const cmd = `cd "${sourceDir}" && zip ${isDirSource ? '-r ' : ''}-q -0 ${passArg} "${outputZip}" "${sourceBase}"`.trim();
             execSync(cmd, { stdio: 'ignore' });
             const outStats = fs.statSync(outputZip);
             parts.push({
@@ -631,6 +652,31 @@ function processAndValidateRomFile(filePath, destDir, isSwitch2 = false) {
             if (candidateMagic.type === 'NSP' || candidateMagic.type === 'XCI') {
                 extractedRomPath = candidatePath;
                 extractedMagic = candidateMagic;
+
+                // Detect multi-file PORT/BACKPORT packages (e.g. NXBrew "[Nintendo Switch PORT]" releases):
+                // a tiny NSP/XCI stub (port forwarder) + several GB of companion game data files that
+                // MUST ship together. In that case keep the whole extracted package for repacking
+                // instead of uploading the useless NSP stub alone.
+                const payloadFiles = [];
+                const walkAll = (dir) => {
+                    for (const f of fs.readdirSync(dir)) {
+                        const fp = path.join(dir, f);
+                        const st = fs.statSync(fp);
+                        if (st.isDirectory()) walkAll(fp);
+                        else payloadFiles.push({ path: fp, size: st.size });
+                    }
+                };
+                walkAll(currentExtractDir);
+                const totalExtractedBytes = payloadFiles.reduce((s, f) => s + f.size, 0);
+                const romBytes = fs.statSync(extractedRomPath).size;
+                const otherLargeFiles = payloadFiles.filter(f => f.path !== extractedRomPath && f.size > 30 * 1024 * 1024);
+
+                if (romBytes < 50 * 1024 * 1024 && totalExtractedBytes > 100 * 1024 * 1024 && otherLargeFiles.length > 0) {
+                    console.log(`    🧩 Multi-file PORT/BACKPORT package detected: NSP/XCI stub (${formatBytes(romBytes)}) + ${otherLargeFiles.length} data file(s) (${formatBytes(totalExtractedBytes)} total).`);
+                    console.log(`    🧩 Keeping the WHOLE extracted package (NSP + game data) for repacking.`);
+                    extractedRomPath = currentExtractDir; // directory payload
+                    extractedMagic = { type: 'PACKAGE', description: `Multi-file Switch PORT/BACKPORT package (${formatBytes(totalExtractedBytes)})` };
+                }
                 break;
             }
 
@@ -670,7 +716,11 @@ function processAndValidateRomFile(filePath, destDir, isSwitch2 = false) {
             throw new Error(`Could not find a valid Nintendo Switch ROM after extracting archive.`);
         }
 
-        console.log(`    ✅ Extracted inner ROM: "${path.basename(extractedRomPath)}" (${formatBytes(fs.statSync(extractedRomPath).size)}) [${extractedMagic.type}]`);
+        if (extractedMagic.type === 'PACKAGE') {
+            console.log(`    ✅ Extracted full PORT package ready for repacking: ${extractedMagic.description}`);
+        } else {
+            console.log(`    ✅ Extracted inner ROM: "${path.basename(extractedRomPath)}" (${formatBytes(fs.statSync(extractedRomPath).size)}) [${extractedMagic.type}]`);
+        }
 
         // Remove original source archive file
         try { fs.unlinkSync(filePath); } catch { }
@@ -1427,9 +1477,9 @@ async function run() {
                             const generatedParts = createProtectedParts(validRomPath, DEST_DIR, baseRarName, ZIP_PASSWORD, PART_SIZE_MB);
                             console.log(`    📦 Generated ${generatedParts.length} part(s).`);
 
-                            // Clean up temporary downloaded/extracted source file
+                            // Clean up temporary downloaded/extracted source file (or extracted package dir)
                             if (fs.existsSync(validRomPath)) {
-                                try { fs.unlinkSync(validRomPath); } catch { }
+                                try { fs.rmSync(validRomPath, { recursive: true, force: true }); } catch { }
                             }
 
                             // Step C: Upload all parts to AbreHamrahi Cloud
