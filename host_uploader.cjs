@@ -9,7 +9,7 @@
  * public download folder.
  *
  * Environment:
- *   HOST_UPLOAD_URL          e.g. https://ninten2.ir/upload-api/upload.php
+ *   HOST_UPLOAD_URL          e.g. https://ninten2dl.ir/host-upload-api/upload.php
  *   HOST_UPLOAD_TOKEN        the same token as config.php on the host
  *   HOST_UPLOAD_CHUNK_MB     size of a chunk (default 16)
  *   HOST_UPLOAD_CONCURRENCY   parallel connections per file (default 4)
@@ -23,7 +23,7 @@ const path = require('path');
 
 const { toRemoteName, formatSize } = require('./ftp_uploader.cjs');
 
-const API_URL = (process.env.HOST_UPLOAD_URL || '').trim();
+let API_URL = (process.env.HOST_UPLOAD_URL || '').trim();
 const API_TOKEN = (process.env.HOST_UPLOAD_TOKEN || '').trim();
 const CHUNK_MB = Math.max(1, parseInt(process.env.HOST_UPLOAD_CHUNK_MB || '16', 10) || 16);
 const CONCURRENCY = Math.max(1, parseInt(process.env.HOST_UPLOAD_CONCURRENCY || '4', 10) || 4);
@@ -42,6 +42,24 @@ function isEnabled() {
 }
 
 /**
+ * Older instructions pointed at /upload-api/upload.php while the folder in the
+ * repository (and on the host) is called host-upload-api. If the configured URL
+ * returns 404, try the other path before giving up.
+ */
+function alternateApiUrl(urlString) {
+    try {
+        const url = new URL(urlString);
+
+        if (url.pathname.includes('/upload-api/upload.php')) {
+            url.pathname = url.pathname.replace('/upload-api/upload.php', '/host-upload-api/upload.php');
+            return url.toString();
+        }
+    } catch { }
+
+    return null;
+}
+
+/**
  * Verify that the API is reachable, configured and accepts our token.
  */
 async function checkConnection() {
@@ -49,7 +67,28 @@ async function checkConnection() {
         throw new Error('HOST_UPLOAD_URL / HOST_UPLOAD_TOKEN are not set');
     }
 
-    const info = await requestJson('ping', null, { method: 'GET', retries: 1 });
+    let info;
+
+    try {
+        info = await requestJson('ping', null, { method: 'GET', retries: 1 });
+    } catch (error) {
+        const alternate = error.statusCode === 404 ? alternateApiUrl(API_URL) : null;
+
+        if (!alternate) {
+            throw error;
+        }
+
+        const previous = API_URL;
+        API_URL = alternate;
+
+        try {
+            info = await requestJson('ping', null, { method: 'GET', retries: 1 });
+            console.log(`    ℹ️ HOST_UPLOAD_URL "${previous}" returned 404; using "${alternate}" instead.`);
+        } catch (retryError) {
+            API_URL = previous;
+            throw retryError;
+        }
+    }
 
     if (info.target_writable === false) {
         console.warn('    ⚠️ Upload API says the download folder is not writable; uploads may fail.');
