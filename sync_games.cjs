@@ -9,9 +9,9 @@
  * 3. Downloads Base Game, Updates, DLCs via high-speed pipeline (aria2 / stream)
  * 4. Validates downloaded file (rejects HTML/403 error pages)
  * 5. Packages & splits into 2GB password-protected parts (.part1.rar, .part2.rar) if > 2GB
- * 6. Uploads all parts to filebin (fast temporary host) or FTP, then either sends a
- *    download job to the download host API (which downloads the parts via cron and
- *    updates the main site) or pushes the links directly to the site.
+ * 6. Uploads all parts to your own download host over the multi-connection HTTP
+ *    upload API (or FTP when the API is not configured) with structured folders
+ *    (Nintendo_Switch/<Game_Title>/...)
  * 7. Cleans up local files to preserve runner disk space
  * 8. Sends public download links and part metadata back to website API (/api/v1/games/queue/complete)
  */
@@ -42,10 +42,12 @@ const {
     uploadFiles: uploadFilesOverFtp
 } = require('./ftp_uploader.cjs');
 
-const {
-    newBinName: newFilebinBinName,
-    uploadFiles: uploadFilesToFilebin
-} = require('./filebin_uploader.cjs');
+const hostUploader = require('./host_uploader.cjs');
+// Prefer the parallel chunked HTTP upload API when it is configured; FTP stays as fallback.
+const USE_HOST_API = hostUploader.isEnabled();
+const UPLOAD_SERVER_LABEL = USE_HOST_API
+    ? 'دانلود مستقیم از هاست (API)'
+    : 'دانلود مستقیم از هاست (FTP)';
 
 // Parse CLI flags
 const args = process.argv.slice(2);
@@ -81,16 +83,6 @@ const BATCH_LIMIT = parseInt(params['limit'] || '50', 10) || 50;
 const FORCE_REUPLOAD = params['force-reupload'] === true || params['force'] === true || process.env.FORCE_REUPLOAD === 'true';
 const MAX_RUN_MINUTES = parseInt(params['max-time-minutes'] || process.env.MAX_RUN_MINUTES || '180', 10) || 180; // Soft time limit in minutes
 const RUN_START_TIME = Date.now();
-
-// Upload destination: filebin (default when the download host API is configured) or ftp
-const DOWNLOAD_HOST_API_URL = (params['download-host-api'] || process.env.DOWNLOAD_HOST_API_URL || '').trim();
-const DOWNLOAD_HOST_API_TOKEN = (params['download-host-token'] || process.env.DOWNLOAD_HOST_API_TOKEN || '').trim();
-const HAS_DOWNLOAD_HOST_API = Boolean(DOWNLOAD_HOST_API_URL && DOWNLOAD_HOST_API_TOKEN);
-const UPLOAD_MODE = String(
-    params['upload-mode'] || process.env.UPLOAD_MODE || (HAS_DOWNLOAD_HOST_API ? 'filebin' : 'ftp')
-).toLowerCase() === 'filebin' ? 'filebin' : 'ftp';
-// filebin only makes sense together with the download host API (it is a temporary transfer host)
-const USE_FILEBIN = UPLOAD_MODE === 'filebin' && HAS_DOWNLOAD_HOST_API;
 
 /**
  * Parse multi-game batch text format into an array of game targets.
@@ -494,73 +486,6 @@ function apiRequest(endpoint, method = 'GET', data = null) {
 }
 
 /**
- * Send a download job (filebin URLs + complete payload) to the download host API.
- * The host stores the job in a JSON file and its cron downloads the parts, then
- * pushes the final host links to the main site.
- */
-function postDownloadHostJob(job) {
-    return new Promise((resolve, reject) => {
-        if (!HAS_DOWNLOAD_HOST_API) {
-            reject(new Error('DOWNLOAD_HOST_API_URL / DOWNLOAD_HOST_API_TOKEN is not configured'));
-            return;
-        }
-        const url = new URL(DOWNLOAD_HOST_API_URL);
-        url.searchParams.set('action', 'job');
-        const payload = Buffer.from(JSON.stringify(job), 'utf-8');
-        const protocol = url.protocol === 'https:' ? https : http;
-        const maxAttempts = 3;
-        let attempt = 0;
-
-        const run = () => {
-            attempt++;
-            const req = protocol.request({
-                hostname: url.hostname,
-                port: url.port || (url.protocol === 'https:' ? 443 : 80),
-                path: url.pathname + url.search,
-                method: 'POST',
-                headers: {
-                    'User-Agent': 'Games-Sync-Worker/3.0',
-                    'Accept': 'application/json',
-                    'Content-Type': 'application/json',
-                    'Content-Length': payload.length,
-                    'X-Download-Token': DOWNLOAD_HOST_API_TOKEN
-                }
-            }, (res) => {
-                let body = '';
-                res.on('data', chunk => { body += chunk; });
-                res.on('end', () => {
-                    let parsed = null;
-                    try { parsed = body ? JSON.parse(body) : null; } catch { parsed = null; }
-                    if (res.statusCode >= 200 && res.statusCode < 300) {
-                        resolve(parsed || { status: 'ok' });
-                        return;
-                    }
-                    const message = parsed && (parsed.message || parsed.error)
-                        ? (parsed.message || parsed.error)
-                        : body.slice(0, 300);
-                    if (attempt < maxAttempts && (res.statusCode >= 500 || res.statusCode === 429)) {
-                        setTimeout(run, 2000 * attempt);
-                        return;
-                    }
-                    reject(new Error(`Download host API HTTP ${res.statusCode}: ${message}`));
-                });
-            });
-            req.setTimeout(60000, () => req.destroy(new Error('Download host API request timed out')));
-            req.on('error', (err) => {
-                if (attempt < maxAttempts) {
-                    setTimeout(run, 2000 * attempt);
-                    return;
-                }
-                reject(err);
-            });
-            req.write(payload);
-            req.end();
-        };
-        run();
-    });
-}
-
-/**
  * Detect file format via Magic Bytes header inspection
  */
 function inspectFileMagicBytes(filePath) {
@@ -843,12 +768,14 @@ async function run() {
     console.log('===============================================================');
     console.log(`🌐 Target Website API: ${API_BASE_URL}`);
 
-    if (!hasFtpConfig()) {
-        console.error('❌ Error: FTP is not configured. Set FTP_HOST / FTP_USER / FTP_PASSWORD (and FTP_GAMES_REMOTE_DIR / FTP_GAMES_PUBLIC_URL for your own download host).');
+    if (!USE_HOST_API && !hasFtpConfig()) {
+        console.error('❌ Error: No upload backend is configured. Set HOST_UPLOAD_URL / HOST_UPLOAD_TOKEN for the upload API, or FTP_HOST / FTP_USER / FTP_PASSWORD for FTP.');
         process.exit(1);
     }
 
-    console.log('📡 Upload backend: FTP to your own download host (one connection per file)');
+    console.log(USE_HOST_API
+        ? '📡 Upload backend: Host Upload API (parallel chunked HTTP connections)'
+        : '📡 Upload backend: FTP to your own download host (one connection per file)');
 
     if (!fs.existsSync(DEST_DIR)) {
         fs.mkdirSync(DEST_DIR, { recursive: true });
@@ -898,15 +825,26 @@ async function run() {
 
     console.log(`✨ Found ${queueItems.length} game(s) to process.\n`);
 
-    // 2. Verify access to the download host (FTP is also used to look for files already uploaded)
-    console.log('🔑 Connecting to the download host over FTP...');
-    try {
-        checkFtpConnection();
-    } catch (ftpErr) {
-        console.error(`❌ Error: ${ftpErr.message}`);
-        process.exit(1);
+    // 2. Verify access to the download host (also used to look for files already uploaded)
+    if (USE_HOST_API) {
+        console.log('🔑 Checking the upload API connection and token...');
+        try {
+            await hostUploader.checkConnection();
+        } catch (apiErr) {
+            console.error(`❌ Error: ${apiErr.message}`);
+            process.exit(1);
+        }
+        console.log('✅ Upload API is reachable and the token is valid!\n');
+    } else {
+        console.log('🔑 Connecting to the download host over FTP...');
+        try {
+            checkFtpConnection();
+        } catch (ftpErr) {
+            console.error(`❌ Error: ${ftpErr.message}`);
+            process.exit(1);
+        }
+        console.log('✅ FTP login to the download host successful!\n');
     }
-    console.log('✅ FTP login to the download host successful!\n');
 
     for (const item of queueItems) {
         console.log('---------------------------------------------------------------');
@@ -1228,8 +1166,6 @@ async function run() {
             }
 
             const uploadedFiles = [];
-            const jobParts = [];
-            let filebinBin = null;
             const currentPlatform = item.system_platform || SYSTEM_PLATFORM || 'Nintendo Switch';
             let platformFolder = 'Nintendo_Switch';
             if (currentPlatform === 'Nintendo Switch 2') {
@@ -1262,7 +1198,7 @@ async function run() {
                             await new Promise(r => setTimeout(r, 4000));
                         }
 
-                        console.log(`    ☁️ Target folder on download host: "${remoteDirFor(targetRemoteFolder)}"...`);
+                        console.log(`    ☁️ Target folder on download host: "${USE_HOST_API ? targetRemoteFolder : remoteDirFor(targetRemoteFolder)}"...`);
 
                         // Candidate filenames to check on the host before downloading
                         const candidateNames = [
@@ -1284,7 +1220,9 @@ async function run() {
                         let existingCloudFile = null;
                         if (!FORCE_REUPLOAD) {
                             console.log(`    🔍 Checking if file already exists on the download host...`);
-                            existingCloudFile = findExistingFile(targetRemoteFolder, candidateNames);
+                            existingCloudFile = USE_HOST_API
+                                ? await hostUploader.findExistingFile(targetRemoteFolder, candidateNames)
+                                : findExistingFile(targetRemoteFolder, candidateNames);
                         } else {
                             console.log(`    ⚡ [FORCE RE-UPLOAD] Skipping host cache check - will re-download, split into ${PART_SIZE_MB}MB parts & re-upload.`);
                         }
@@ -1323,19 +1261,9 @@ async function run() {
                                 password: ZIP_PASSWORD,
                                 part_number: 1,
                                 total_parts: 1,
-                                server_name: 'دانلود مستقیم از هاست (FTP)',
+                                server_name: UPLOAD_SERVER_LABEL,
                                 download_url: existingCloudFile.public_url,
                                 folder_path: targetRemoteFolder,
-                            });
-                            jobParts.push({
-                                name: existingCloudFile.name,
-                                size: Number(existingCloudFile.size) || 0,
-                                folder_path: targetRemoteFolder,
-                                filebin_url: null,
-                                final_url: existingCloudFile.public_url,
-                                file_type: fileTypeKey,
-                                part_number: 1,
-                                total_parts: 1
                             });
                             fileSuccess = true;
                             break;
@@ -1534,7 +1462,9 @@ async function run() {
 
                             if (!FORCE_REUPLOAD) {
                                 for (const entry of partsPlan) {
-                                    const existingPart = findExistingFile(targetRemoteFolder, [entry.part.name]);
+                                    const existingPart = USE_HOST_API
+                                        ? await hostUploader.findExistingFile(targetRemoteFolder, [entry.part.name])
+                                        : findExistingFile(targetRemoteFolder, [entry.part.name]);
                                     if (existingPart && existingPart.size === entry.part.size) {
                                         entry.existing = existingPart;
                                         console.log(`    ⚡ Reusing existing verified part on host: ${entry.part.name}`);
@@ -1548,22 +1478,10 @@ async function run() {
                             }
 
                             if (pendingParts.length > 0) {
-                                let uploadOutcome;
-                                if (USE_FILEBIN) {
-                                    if (!filebinBin) {
-                                        filebinBin = newFilebinBinName(cleanFolderName(gameData.title));
-                                        console.log(`    📦 Filebin bin for this game: ${filebinBin}`);
-                                    }
-                                    uploadOutcome = await uploadFilesToFilebin(
-                                        filebinBin,
-                                        pendingParts.map(entry => ({ path: entry.part.path, name: entry.part.name }))
-                                    );
-                                } else {
-                                    uploadOutcome = await uploadFilesOverFtp(
-                                        targetRemoteFolder,
-                                        pendingParts.map(entry => ({ path: entry.part.path, name: entry.part.name }))
-                                    );
-                                }
+                                const pendingFileList = pendingParts.map(entry => ({ path: entry.part.path, name: entry.part.name }));
+                                const uploadOutcome = USE_HOST_API
+                                    ? await hostUploader.uploadFiles(targetRemoteFolder, pendingFileList)
+                                    : await uploadFilesOverFtp(targetRemoteFolder, pendingFileList);
 
                                 if (uploadOutcome.failures.length > 0) {
                                     throw new Error(`${uploadOutcome.failures.length} of ${pendingParts.length} part(s) failed to upload: ${uploadOutcome.failures.map(f => f.name).join(', ')}`);
@@ -1599,19 +1517,9 @@ async function run() {
                                     password: ZIP_PASSWORD,
                                     part_number: part.partNumber,
                                     total_parts: part.totalParts,
-                                    server_name: USE_FILEBIN ? 'دانلود مستقیم از هاست' : 'دانلود مستقیم از هاست (FTP)',
+                                    server_name: UPLOAD_SERVER_LABEL,
                                     download_url: partUploadResult.public_url,
                                     folder_path: targetRemoteFolder,
-                                });
-                                jobParts.push({
-                                    name: partUploadResult.name,
-                                    size: Number(partUploadResult.size) || Number(part.size) || 0,
-                                    folder_path: targetRemoteFolder,
-                                    filebin_url: (!entry.existing && USE_FILEBIN) ? partUploadResult.public_url : null,
-                                    final_url: entry.existing ? partUploadResult.public_url : null,
-                                    file_type: fileTypeKey,
-                                    part_number: part.partNumber,
-                                    total_parts: part.totalParts
                                 });
 
                                 // Clean up local part file
@@ -1639,8 +1547,8 @@ async function run() {
                 throw new Error('No files were successfully processed or uploaded for this game.');
             }
 
-            // 5. Complete task: either hand a job to the download host (filebin mode)
-            //    or push the links straight to the main site (ftp mode).
+            // 5. Complete task in Website API
+            console.log(`\n📤 Sending ${uploadedFiles.length} download links and metadata back to website API...`);
             const completePayload = {
                 queue_id: item.id,
                 game_title: gameData.title,
@@ -1669,27 +1577,8 @@ async function run() {
                 nswpedia_url: item.nswpedia_url,
             };
 
-            let completeRes;
-            if (USE_FILEBIN && HAS_DOWNLOAD_HOST_API) {
-                const jobId = `${process.env.GITHUB_RUN_ID || Date.now()}-${item.id || 0}-${gameData.titleId || 'game'}-${Date.now().toString(36)}`;
-                const jobPayload = {
-                    job_id: jobId,
-                    created_at: Math.floor(Date.now() / 1000),
-                    queue_id: Number(item.id) || 0,
-                    game_title: gameData.title,
-                    folder_path: jobParts[0] ? jobParts[0].folder_path : null,
-                    filebin_bin: filebinBin,
-                    parts: jobParts,
-                    complete_payload: completePayload
-                };
-                console.log(`\n📤 Sending download job to download host API (${jobParts.length} part(s), ${uploadedFiles.length} site file(s))...`);
-                completeRes = await postDownloadHostJob(jobPayload);
-                console.log(`✅ Download host response: ${completeRes.message || completeRes.status || 'queued'}`);
-            } else {
-                console.log(`\n📤 Sending ${uploadedFiles.length} download links and metadata back to website API...`);
-                completeRes = await apiRequest('/api/v1/games/queue/complete', 'POST', completePayload);
-                console.log(`✅ API response: ${completeRes.message || 'Complete!'}`);
-            }
+            const completeRes = await apiRequest('/api/v1/games/queue/complete', 'POST', completePayload);
+            console.log(`✅ API response: ${completeRes.message || 'Complete!'}`);
 
             console.log(`\n🎉 Queue Item #${item.id} (${gameData.title}) completed successfully with ${uploadedFiles.length} file(s)!`);
 

@@ -82,6 +82,11 @@ jobs:
           SYNC_API_TOKEN: ${{ secrets.SYNC_API_TOKEN || vars.SYNC_API_TOKEN }}
           ZIP_PASSWORD: ${{ vars.ZIP_PASSWORD || secrets.ZIP_PASSWORD }}
           RAW_BATCH_INPUT: ${{ github.event.inputs.batch_games }}
+          HOST_UPLOAD_URL: ${{ vars.HOST_UPLOAD_URL || secrets.HOST_UPLOAD_URL }}
+          HOST_UPLOAD_TOKEN: ${{ secrets.HOST_UPLOAD_TOKEN || vars.HOST_UPLOAD_TOKEN }}
+          HOST_UPLOAD_CHUNK_MB: ${{ vars.HOST_UPLOAD_CHUNK_MB || secrets.HOST_UPLOAD_CHUNK_MB }}
+          HOST_UPLOAD_CONCURRENCY: ${{ vars.HOST_UPLOAD_CONCURRENCY || secrets.HOST_UPLOAD_CONCURRENCY }}
+          HOST_UPLOAD_RETRIES: ${{ vars.HOST_UPLOAD_RETRIES || secrets.HOST_UPLOAD_RETRIES }}
           FTP_HOST: ${{ secrets.FTP_HOST }}
           FTP_USER: ${{ secrets.FTP_USER }}
           FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
@@ -93,11 +98,6 @@ jobs:
           FTP_GAMES_REMOTE_DIR: ${{ secrets.FTP_GAMES_REMOTE_DIR }}
           FTP_GAMES_PUBLIC_URL: ${{ secrets.FTP_GAMES_PUBLIC_URL }}
           RAW_PART_SIZE_MB: ${{ github.event.inputs.part_size_mb }}
-          DOWNLOAD_HOST_API_URL: ${{ vars.DOWNLOAD_HOST_API_URL || secrets.DOWNLOAD_HOST_API_URL }}
-          DOWNLOAD_HOST_API_TOKEN: ${{ secrets.DOWNLOAD_HOST_API_TOKEN }}
-          UPLOAD_MODE: ${{ vars.UPLOAD_MODE || 'filebin' }}
-          FILEBIN_BASE_URL: ${{ vars.FILEBIN_BASE_URL }}
-          FILEBIN_CID: ${{ secrets.FILEBIN_CID }}
         run: |
           CMD="node sync_games.cjs"
 
@@ -141,9 +141,7 @@ jobs:
 
       - name: 📋 Display Summary
         if: always()
-        env:
-          UPLOAD_MODE: ${{ vars.UPLOAD_MODE || 'filebin' }}
         run: |
-          echo "### 🎮 انتقال بازی نینتندو سوییچ به هاست دانلود انجام شد!" >> $GITHUB_STEP_SUMMARY
+          echo "### 🎮 انتقال بازی نینتندو سوییچ به هاست دانلود (FTP) انجام شد!" >> $GITHUB_STEP_SUMMARY
           echo "- **زمان اجرا:** $(date -u)" >> $GITHUB_STEP_SUMMARY
-          echo "- **حالت آپلود:** \`${UPLOAD_MODE:-filebin}\` (در حالت filebin فایل‌ها به filebin و سپس به صف دانلود هاست ارسال می‌شوند)." >> $GITHUB_STEP_SUMMARY
+          echo "- **وضعیت:** با موفقیت پردازش شد و لینک‌ها به سایت ارسال گردید." >> $GITHUB_STEP_SUMMARY

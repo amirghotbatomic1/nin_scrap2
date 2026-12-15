@@ -41,6 +41,55 @@ function isEnabled() {
     return Boolean(API_URL && API_TOKEN);
 }
 
+/**
+ * Verify that the API is reachable, configured and accepts our token.
+ */
+async function checkConnection() {
+    if (!isEnabled()) {
+        throw new Error('HOST_UPLOAD_URL / HOST_UPLOAD_TOKEN are not set');
+    }
+
+    const info = await requestJson('ping', null, { method: 'GET', retries: 1 });
+
+    if (info.target_writable === false) {
+        console.warn('    ⚠️ Upload API says the download folder is not writable; uploads may fail.');
+    }
+
+    return info;
+}
+
+/**
+ * Look for an already uploaded copy of a file through the API, so a huge ROM
+ * does not have to be downloaded and uploaded again.
+ * Returns { name, size, public_url } or null.
+ */
+async function findExistingFile(folderPath, candidateNames) {
+    if (!isEnabled()) return null;
+
+    const candidates = (Array.isArray(candidateNames) ? candidateNames : [candidateNames])
+        .map(name => String(name || '').trim())
+        .filter(Boolean);
+
+    if (candidates.length === 0) return null;
+
+    try {
+        const answer = await requestJson('stat', { folder: folderPath, names: candidates });
+
+        if (!answer.exists) return null;
+
+        console.log(`    🔍 Found existing file on host: ${answer.name} (${formatSize(answer.size)})`);
+
+        return {
+            name: answer.name,
+            size: answer.size,
+            public_url: answer.url
+        };
+    } catch (error) {
+        console.warn(`    ⚠️ Could not check existing files through the API: ${error.message}`);
+        return null;
+    }
+}
+
 function actionUrl(action, query = {}) {
     const url = new URL(API_URL);
     url.searchParams.set('action', action);
@@ -325,6 +374,8 @@ function sleep(ms) {
 
 module.exports = {
     isEnabled,
+    checkConnection,
+    findExistingFile,
     uploadFile,
     uploadFiles
 };
