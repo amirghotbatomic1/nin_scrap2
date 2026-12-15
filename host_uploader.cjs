@@ -12,7 +12,7 @@
  *   HOST_UPLOAD_URL          e.g. https://ninten2dl.ir/host-upload-api/upload.php
  *   HOST_UPLOAD_TOKEN        the same token as config.php on the host
  *   HOST_UPLOAD_CHUNK_MB     size of a chunk (default 16)
- *   HOST_UPLOAD_CONCURRENCY   parallel connections per file (default 4)
+ *   HOST_UPLOAD_CONCURRENCY   parallel connections per file (default 8)
  *   HOST_UPLOAD_RETRIES       attempts per chunk (default 3)
  */
 
@@ -26,7 +26,7 @@ const { toRemoteName, formatSize } = require('./ftp_uploader.cjs');
 let API_URL = (process.env.HOST_UPLOAD_URL || '').trim();
 const API_TOKEN = (process.env.HOST_UPLOAD_TOKEN || '').trim();
 const CHUNK_MB = Math.max(1, parseInt(process.env.HOST_UPLOAD_CHUNK_MB || '16', 10) || 16);
-const CONCURRENCY = Math.max(1, parseInt(process.env.HOST_UPLOAD_CONCURRENCY || '4', 10) || 4);
+const CONCURRENCY = Math.max(1, parseInt(process.env.HOST_UPLOAD_CONCURRENCY || '8', 10) || 8);
 const RETRIES = Math.max(1, parseInt(process.env.HOST_UPLOAD_RETRIES || '3', 10) || 3);
 const REQUEST_TIMEOUT_MS = 120000;
 
