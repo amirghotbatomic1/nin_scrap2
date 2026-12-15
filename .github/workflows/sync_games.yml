@@ -70,6 +70,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y aria2 rar unrar p7zip-full zip unzip
 
+      - name: 🐍 Install Python deps for ouo.io resolver (NXBrew short links)
+        run: |
+          pip install curl_cffi requests || pip3 install curl_cffi requests || true
+
       - name: ⚡ Execute NSWPedia Sync Pipeline
         id: sync_step
         env:

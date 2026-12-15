@@ -57,6 +57,11 @@ const OFFICIAL_FALLBACK_URLS = {
     'suyu-linux-x86_64.AppImage': 'https://archive.org/download/suyu-emulator-releases/suyu-linux-x86_64.AppImage',
     'torzu-windows-msvc.zip': 'https://archive.org/download/torzu-switch-emulator/torzu-windows-msvc.zip',
     'torzu-linux.AppImage': 'https://archive.org/download/torzu-switch-emulator/torzu-linux.AppImage',
+    'Dusklight-v2.0.3-win32-x86_64.zip': 'https://github.com/TwilitRealm/dusklight/releases/download/v2.0.3/Dusklight-v2.0.3-win32-x86_64.zip',
+    'Dusklight-v2.0.3-linux-x86_64.AppImage': 'https://github.com/TwilitRealm/dusklight/releases/download/v2.0.3/Dusklight-v2.0.3-linux-x86_64.AppImage',
+    'Dusklight-v2.0.3-macos-arm64.zip': 'https://github.com/TwilitRealm/dusklight/releases/download/v2.0.3/Dusklight-v2.0.3-macos-arm64.zip',
+    'Dusklight-v2.0.3-android-arm64.apk': 'https://github.com/TwilitRealm/dusklight/releases/download/v2.0.3/Dusklight-v2.0.3-android-arm64.apk',
+    'Dusklight-v2.0.3-ios-arm64.ipa': 'https://github.com/TwilitRealm/dusklight/releases/download/v2.0.3/Dusklight-v2.0.3-ios-arm64.ipa',
     'Nintendo-Switch-Firmware-21.2.0.zip': 'https://archive.org/download/nintendo-switch-firmware.-21.2.0/Prodkeys.io_Firmware_21.2.0.zip',
     'prod.keys': 'https://archive.org/download/nspk1901/prod.keys'
 };
@@ -80,6 +85,13 @@ const DEFAULT_RELEASES_BY_SLUG = {
     'torzu': [
         { platform: 'windows', architecture: 'x64', file_name: 'torzu-windows-msvc.zip', download_url: 'https://archive.org/download/torzu-switch-emulator/torzu-windows-msvc.zip' },
         { platform: 'linux', architecture: 'x64', file_name: 'torzu-linux.AppImage', download_url: 'https://archive.org/download/torzu-switch-emulator/torzu-linux.AppImage' },
+    ],
+    'dusklight': [
+        { platform: 'windows', architecture: 'x64', file_name: 'Dusklight-v2.0.3-win32-x86_64.zip', download_url: 'https://github.com/TwilitRealm/dusklight/releases/download/v2.0.3/Dusklight-v2.0.3-win32-x86_64.zip' },
+        { platform: 'linux', architecture: 'x64', file_name: 'Dusklight-v2.0.3-linux-x86_64.AppImage', download_url: 'https://github.com/TwilitRealm/dusklight/releases/download/v2.0.3/Dusklight-v2.0.3-linux-x86_64.AppImage' },
+        { platform: 'macos', architecture: 'arm64', file_name: 'Dusklight-v2.0.3-macos-arm64.zip', download_url: 'https://github.com/TwilitRealm/dusklight/releases/download/v2.0.3/Dusklight-v2.0.3-macos-arm64.zip' },
+        { platform: 'android', architecture: 'arm64', file_name: 'Dusklight-v2.0.3-android-arm64.apk', download_url: 'https://github.com/TwilitRealm/dusklight/releases/download/v2.0.3/Dusklight-v2.0.3-android-arm64.apk' },
+        { platform: 'ios', architecture: 'arm64', file_name: 'Dusklight-v2.0.3-ios-arm64.ipa', download_url: 'https://github.com/TwilitRealm/dusklight/releases/download/v2.0.3/Dusklight-v2.0.3-ios-arm64.ipa' },
     ],
     'switch-firmware-keys': [
         { platform: 'windows', architecture: 'universal', file_name: 'Nintendo-Switch-Firmware-21.2.0.zip', download_url: 'https://archive.org/download/nintendo-switch-firmware.-21.2.0/Prodkeys.io_Firmware_21.2.0.zip' },

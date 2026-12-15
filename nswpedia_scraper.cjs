@@ -42,6 +42,8 @@ function fetchUrl(urlStr, options = {}, retries = 4) {
             defaultRef = 'https://nintendo-roms.com/';
         } else if (parsedUrl.hostname.includes('nswvault.com')) {
             defaultRef = 'https://nswvault.com/';
+        } else if (parsedUrl.hostname.includes('nxbrew.net')) {
+            defaultRef = 'https://nxbrew.net/';
         } else if (parsedUrl.hostname.includes('nsvault.me') || parsedUrl.hostname.includes('dlsitex.online')) {
             defaultRef = 'https://nsvault.me/';
         }
@@ -440,6 +442,51 @@ async function searchGames(query, limit = 10, source = 'all') {
         }
     }
 
+    // 4. Search NXBrew
+    if ((source === 'all' || source === 'nxbrew') && results.length < limit) {
+        try {
+            const nxbrewSearchUrl = `https://nxbrew.net/?s=${encodeURIComponent(query)}`;
+            const response = await fetchUrl(nxbrewSearchUrl, { referer: 'https://nxbrew.net/' });
+            const html = response.body;
+
+            // WordPress articles: <article class="... post-list ..."> ... <h2 class="post-title"><a href="...">Title</a></h2>
+            const articleRegex = /<article\b[^>]*>([\s\S]*?)<\/article>/gi;
+            let match;
+
+            while ((match = articleRegex.exec(html)) !== null && results.length < limit) {
+                const block = match[1];
+                const linkMatch = block.match(/<a\b[^>]*href=['"](https:\/\/nxbrew\.net\/[a-z0-9-]+\/)['"][^>]*>([\s\S]*?)<\/a>/i);
+                if (!linkMatch) continue;
+
+                const url = linkMatch[1];
+                if (seenUrls.has(url)) continue;
+                seenUrls.add(url);
+
+                const rawTitle = stripHtml(linkMatch[2]).trim();
+                const imgMatch = block.match(/<img[^>]+src=['"]([^'"]+)['"]/i);
+                const cover = imgMatch ? imgMatch[1] : null;
+
+                const badges = [];
+                const catRegex = /category-([a-z0-9-]+)/gi;
+                let cMatch;
+                while ((cMatch = catRegex.exec(match[0])) !== null) {
+                    const cat = cMatch[1].replace(/-/g, ' ').replace(/\b\w/g, l => l.toUpperCase());
+                    if (!badges.includes(cat)) badges.push(cat);
+                }
+
+                results.push({
+                    title: rawTitle,
+                    url,
+                    cover,
+                    badges,
+                    source: 'NXBrew'
+                });
+            }
+        } catch (err) {
+            // Ignore NXBrew search error
+        }
+    }
+
     return results;
 }
 
@@ -534,6 +581,44 @@ async function getLatestGames(page = 1, limit = 12, source = 'all') {
             }
         } catch (err) {
             // Ignore
+        }
+    }
+
+    if ((source === 'all' || source === 'nxbrew') && results.length < limit) {
+        try {
+            const nxbCatUrl = page > 1
+                ? `https://nxbrew.net/switch-games/page/${page}/`
+                : `https://nxbrew.net/switch-games/`;
+
+            const response = await fetchUrl(nxbCatUrl, { referer: 'https://nxbrew.net/' });
+            const html = response.body;
+
+            const articleRegex = /<article\b[^>]*>([\s\S]*?)<\/article>/gi;
+            let match;
+
+            while ((match = articleRegex.exec(html)) !== null && results.length < limit) {
+                const block = match[1];
+                const linkMatch = block.match(/<a\b[^>]*href=['"](https:\/\/nxbrew\.net\/[a-z0-9-]+\/)['"][^>]*>([\s\S]*?)<\/a>/i);
+                if (!linkMatch) continue;
+
+                const url = linkMatch[1];
+                if (seenUrls.has(url)) continue;
+                seenUrls.add(url);
+
+                const rawTitle = stripHtml(linkMatch[2]).trim();
+                const imgMatch = block.match(/<img[^>]+src=['"]([^'"]+)['"]/i);
+                const cover = imgMatch ? imgMatch[1] : null;
+
+                results.push({
+                    title: rawTitle,
+                    url,
+                    cover,
+                    badges: ['Switch'],
+                    source: 'NXBrew'
+                });
+            }
+        } catch (err) {
+            // Ignore NXBrew listing error
         }
     }
 
@@ -838,10 +923,78 @@ async function resolveNintendoShortLink(shortUrl) {
 }
 
 /**
+ * Resolve ouo.io / ouo.press short links (used by NXBrew & similar sites) via
+ * the Python helper (ouo_resolver.py) which impersonates a browser TLS fingerprint
+ * and harvests a reCAPTCHA v3 token. Runs one Python process per batch of codes.
+ */
+const OUO_RESOLVER_PY = path.join(__dirname, 'ouo_resolver.py');
+const _ouoCache = new Map();
+let _ouoPythonBroken = false;
+
+function resolveOuoLinks(codesOrUrls) {
+    return new Promise((resolve) => {
+        const codes = [...new Set((codesOrUrls || [])
+            .filter(c => c && typeof c === 'string')
+            .map(c => c.trim().split('?')[0].replace(/\/$/, '').split('/').pop())
+            .filter(Boolean))];
+
+        const out = {};
+        const pending = codes.filter(c => !_ouoCache.has(c));
+        codes.forEach(c => { if (_ouoCache.has(c)) out[c] = _ouoCache.get(c); });
+
+        if (pending.length === 0) return resolve(out);
+        if (_ouoPythonBroken) {
+            pending.forEach(c => out[c] = null);
+            return resolve(out);
+        }
+
+        const { spawn } = require('child_process');
+        const py = process.env.OUO_RESOLVER_PYTHON || 'python3';
+        const proc = spawn(py, [OUO_RESOLVER_PY, ...pending], { timeout: 120000 + pending.length * 30000 });
+        let stdout = '';
+        let stderr = '';
+        proc.stdout.on('data', d => { stdout += d; });
+        proc.stderr.on('data', d => { stderr += d; });
+        proc.on('error', (err) => {
+            console.warn(`    ⚠️ ouo_resolver.py not executable (${err.message}) - ouo links will stay unresolved.`);
+            _ouoPythonBroken = true;
+            pending.forEach(c => { _ouoCache.set(c, null); out[c] = null; });
+            resolve(out);
+        });
+        proc.on('close', (code) => {
+            if (code !== 0 || !stdout.trim()) {
+                console.warn(`    ⚠️ ouo_resolver.py failed (exit ${code})${stderr ? ': ' + stderr.split('\n')[0] : ''}`);
+                _ouoPythonBroken = true;
+                pending.forEach(c => { _ouoCache.set(c, null); out[c] = null; });
+                return resolve(out);
+            }
+            try {
+                const map = JSON.parse(stdout.trim().split('\n').pop());
+                for (const [k, v] of Object.entries(map)) {
+                    // Only cache successful resolutions so failed links can be retried later
+                    if (v) _ouoCache.set(k, v);
+                    out[k] = v || null;
+                }
+            } catch (e) {
+                console.warn(`    ⚠️ Failed to parse ouo_resolver.py output: ${e.message}`);
+                _ouoPythonBroken = true;
+                pending.forEach(c => { _ouoCache.set(c, null); out[c] = null; });
+            }
+            resolve(out);
+        });
+    });
+}
+
+/**
  * Resolve direct download storage link from intermediate NSWPedia / NSVault / Dlsitex / Nintendo-Short download URL
  */
 async function resolveDirectDownloadLink(downloadListUrl, options = {}) {
     try {
+        if (/ouo\.(io|press)\//i.test(downloadListUrl)) {
+            const map = await resolveOuoLinks([downloadListUrl]);
+            const code = downloadListUrl.trim().split('?')[0].replace(/\/$/, '').split('/').pop();
+            if (map[code]) return map[code];
+        }
         if (/nintendo-short\.site/i.test(downloadListUrl)) {
             const resolved = await resolveNintendoShortLink(downloadListUrl);
             if (resolved) return resolved;
@@ -989,10 +1142,12 @@ async function scrapeGame(gameUrl, options = { resolveMirrors: true, concurrency
     const isNsVault = /nsvault\.me/i.test(gameUrl) || /dlsitex\.online/i.test(gameUrl) || /nswvault\.com/i.test(gameUrl);
     const isNintendoRoms = /nintendo-roms\.com/i.test(gameUrl);
     const isSwitchRomz = /switch-romz\.com/i.test(gameUrl);
+    const isNxBrew = /nxbrew\.net/i.test(gameUrl);
     let defaultReferer = 'https://nswpedia.com/';
     if (isSwitchRomz) defaultReferer = 'https://switch-romz.com/';
     else if (isNintendoRoms) defaultReferer = 'https://nintendo-roms.com/';
     else if (/nswvault\.com/i.test(gameUrl)) defaultReferer = 'https://nswvault.com/';
+    else if (isNxBrew) defaultReferer = 'https://nxbrew.net/';
     else if (isNsVault) defaultReferer = 'https://nsvault.me/';
 
     let initialHtml;
@@ -1086,6 +1241,34 @@ async function scrapeGame(gameUrl, options = { resolveMirrors: true, concurrency
                      mainHtml.match(/<tr>\s*<th>\s*Publisher\s*<\/th>\s*<td>([\s\S]*?)<\/td>\s*<\/tr>/i) ||
                      mainHtml.match(/Publisher:\s*([^<]+)<br/i);
     if (pubMatch) publisher = stripHtml(pubMatch[1]);
+
+    // 2.5 NXBrew info block (<strong>Title ID: </strong>01001CD475D56000<br> style)
+    if (isNxBrew) {
+        const nxbrewText = stripHtml(mainHtml);
+
+        if (!titleId) {
+            const nxTid = mainHtml.match(/Title\s*ID[:\s]*<\/strong>\s*([0-9A-Fa-f]{16})/i) ||
+                          nxbrewText.match(/Title\s*ID:\s*([0-9A-Fa-f]{16})/i);
+            if (nxTid) titleId = nxTid[1].trim();
+        }
+
+        if (!releaseDate) {
+            const nxRd = mainHtml.match(/Release\s*Date[:\s]*<\/strong>\s*([0-9]{4}-[0-9]{2}-[0-9]{2})/i) ||
+                         nxbrewText.match(/Release\s*Date:\s*([0-9]{4}-[0-9]{2}-[0-9]{2})/i);
+            if (nxRd) releaseDate = nxRd[1].trim();
+        }
+
+        if (!publisher) {
+            const nxPub = mainHtml.match(/Publisher:<\/strong>\s*([^<\r\n]+)</i) ||
+                          nxbrewText.match(/Publisher:\s*([^\r\n<]{2,60})/i);
+            if (nxPub) publisher = stripHtml(nxPub[1]).trim();
+        }
+
+        if (!requiredFirmware) {
+            const nxFw = mainHtml.match(/Title\s*Size[:\s]*<\/strong>\s*([^<\r\n]+)/i);
+            if (nxFw) requiredFirmware = `Size: ${stripHtml(nxFw[1]).trim()}`;
+        }
+    }
 
     // 3. Cover Boxart & Banner
     let cover = null;
@@ -1196,6 +1379,21 @@ async function scrapeGame(gameUrl, options = { resolveMirrors: true, concurrency
         }
     }
 
+    // NXBrew: images inside wp-block-gallery figure.wp-block-image blocks
+    if (isNxBrew) {
+        const galleryRegex = /<figure[^>]*class=['"][^'"]*wp-block-image[^'"]*['"][^>]*>[\s\S]*?<img\b[^>]*\bsrc=['"]([^'"]+)['"][^>]*>/gi;
+        let gMatch;
+        while ((gMatch = galleryRegex.exec(mainHtml)) !== null) {
+            let ssUrl = gMatch[1];
+            if (ssUrl && !/logo|icon|avatar|favicon/i.test(ssUrl)) {
+                ssUrl = ssUrl.replace(/-\d+x\d+(\.[a-zA-Z0-9]+)$/, '$1');
+                if (!screenshots.includes(ssUrl) && ssUrl !== cover && ssUrl !== banner) {
+                    screenshots.push(ssUrl);
+                }
+            }
+        }
+    }
+
     // 5. Game description
     let description = '';
     const descMatch = mainHtml.match(/<div[^>]*class=['"][^'"]*game-description[^'"]*['"][^>]*>([\s\S]*?)<\/div>/i) ||
@@ -1206,6 +1404,14 @@ async function scrapeGame(gameUrl, options = { resolveMirrors: true, concurrency
         description = descMatch[2] ? `${descMatch[1]} is ${descMatch[2]}` : stripHtml(descMatch[1]);
         // Remove standard boilerplate disclaimer if present
         description = description.replace(/About Nintendo-ROMs:[\s\S]*$/i, '').trim();
+    }
+
+    // NXBrew description: <strong>Description:</strong> text...
+    if (!description && isNxBrew) {
+        const nxDesc = mainHtml.match(/<strong>Description:<\/strong>([^<]*|[\s\S]*?<\/p>)/i);
+        if (nxDesc) {
+            description = stripHtml(nxDesc[1]).trim();
+        }
     }
 
     // 5.5 Trailer / Video extraction (switch-romz .game-trailer, iframe youtube/nocookie, data-video, etc.)
@@ -1464,6 +1670,73 @@ async function scrapeGame(gameUrl, options = { resolveMirrors: true, concurrency
         }
     }
 
+    // 6.35 Check NXBrew download section:
+    //   <p ...><strong>Base Game NSP (7.32 GB)</strong></p>          <- group label
+    //   <p><strong>FileKeeper</strong><br><a href="https://ouo.io/xxx">Download</a></p>  <- host row
+    if (mirrorTables.length === 0 && isNxBrew) {
+        const dlSectionMatch = dlHtml.match(/Download\s*Links[\s\S]*$/i);
+        const section = dlSectionMatch ? dlSectionMatch[0] : dlHtml;
+
+        // Group labels (e.g. "Base Game NSP (7.32 GB)", "Update v1.0.1 NSP", "DLC Pack")
+        const labels = [];
+        const labelRegex = /<p[^>]*>\s*<strong>([^<]{2,150}?)<\/strong>\s*<\/p>/gi;
+        let lMatch;
+        while ((lMatch = labelRegex.exec(section)) !== null) {
+            const text = stripHtml(lMatch[1]).trim();
+            if (/Base\s*Game|Update|DLC|Pack|Port|Backport|NUP|NSP|XCI|NSZ|\(\d+(\.\d+)?\s*(KB|MB|GB|TB)\)|v\d/i.test(text)) {
+                labels.push({ index: lMatch.index, text });
+            }
+        }
+
+        // Host rows: <strong>HostName</strong><br><a href="...">Download</a>
+        const rows = [];
+        const rowRegex = /<strong>([^<]{2,60}?)<\/strong>\s*(?:<br\s*\/?>)?\s*<a[^>]+href=['"]([^'"]+)['"][^>]*>\s*(?:&#x2B07;|⬇️|Download)[^<]*<\/a>/gi;
+        let rMatch;
+        while ((rMatch = rowRegex.exec(section)) !== null) {
+            const host = stripHtml(rMatch[1]).trim();
+            const href = rMatch[2].trim();
+            // Skip ad / promo buttons
+            if (/ewxerd\.site|bellnewyork\.org|outlinediabase\.com|download-btn/i.test(href)) continue;
+            rows.push({ index: rMatch.index, host, href });
+        }
+
+        // Assign each row to the closest preceding group label
+        const items = [];
+        for (const row of rows) {
+            let groupLabel = title;
+            let bestIdx = -1;
+            for (const label of labels) {
+                if (label.index < row.index && label.index > bestIdx) {
+                    bestIdx = label.index;
+                    groupLabel = label.text;
+                }
+            }
+
+            const sizeMatch = groupLabel.match(/\(([\d.]+\s*(?:KB|MB|GB|TB))\)/i);
+            const size = sizeMatch ? sizeMatch[1] : '';
+            const fmtMatch = groupLabel.match(/\b(NSP|XCI|NSZ|NUP)\b/i);
+            const details = parseRomItemDetails(groupLabel, fmtMatch ? fmtMatch[1] : 'NSP');
+
+            items.push({
+                name: groupLabel,
+                serverName: row.host,
+                size,
+                format: details.format || 'NSP',
+                type: details.type,
+                version: details.version || 'v1.0.0',
+                intermediateUrl: row.href,
+                directUrl: null
+            });
+        }
+
+        if (items.length > 0) {
+            mirrorTables.push({
+                serverName: 'NXBrew',
+                items
+            });
+        }
+    }
+
     // 6.3 Check Nintendo-ROMs download buttons (.game-header__downloads a.download-btn or links to nintendo-short.site)
     if (mirrorTables.length === 0) {
         // Look for Nintendo-ROMs download buttons
@@ -1543,9 +1816,23 @@ async function scrapeGame(gameUrl, options = { resolveMirrors: true, concurrency
             }
         }
 
+        // Resolve ouo.io short links in ONE sequential Python batch (avoids Cloudflare rate limits)
+        const ouoItems = allItems.filter(item => item.intermediateUrl && /ouo\.(io|press)\//i.test(item.intermediateUrl));
+        if (ouoItems.length > 0) {
+            const map = await resolveOuoLinks(ouoItems.map(item => item.intermediateUrl));
+            for (const item of ouoItems) {
+                const code = item.intermediateUrl.trim().split('?')[0].replace(/\/$/, '').split('/').pop();
+                item.directUrl = map[code] || null;
+                if (!item.directUrl) {
+                    console.warn(`    ⚠️ Could not resolve ouo link for "${item.name}" (${item.serverName})`);
+                }
+            }
+        }
+
+        const remainingItems = allItems.filter(item => !item.directUrl && item.intermediateUrl && !/ouo\.(io|press)\//i.test(item.intermediateUrl));
         const batchSize = options.concurrency || 5;
-        for (let i = 0; i < allItems.length; i += batchSize) {
-            const batch = allItems.slice(i, i + batchSize);
+        for (let i = 0; i < remainingItems.length; i += batchSize) {
+            const batch = remainingItems.slice(i, i + batchSize);
             await Promise.all(batch.map(async (item) => {
                 if (item.intermediateUrl) {
                     item.directUrl = await resolveDirectDownloadLink(item.intermediateUrl, { referer: downloadPageUrl || gameUrl });
@@ -1724,6 +2011,7 @@ module.exports = {
     scrapeGame,
     downloadFile,
     resolveDirectDownloadLink,
+    resolveOuoLinks,
     resolveShareZipDirectLink,
     parseRomItemDetails,
     cleanGameTitle,
@@ -1743,16 +2031,17 @@ if (require.main === module) {
         if (args.length === 0 || args.includes('-h') || args.includes('--help')) {
             console.log(`
 ╔══════════════════════════════════════════════════════════════════════╗
-║      NSWPedia, NSVault & Nintendo-ROMs ROM Scraper & Downloader      ║
+║  NSWPedia, NSVault, Nintendo-ROMs, Switch-Romz & NXBrew Scraper & Downloader  ║
 ╚══════════════════════════════════════════════════════════════════════╝
 
 Usage:
   node scripts/nswpedia_scraper.cjs <URL or Game Name> [options]
 
 Commands & Options:
-  # 1. Scrape and extract direct download links (NSWPedia / NSVault / Nintendo-ROMs):
+  # 1. Scrape and extract direct download links (NSWPedia / NSVault / Nintendo-ROMs / NXBrew):
   node scripts/nswpedia_scraper.cjs "https://nswpedia.com/nintendo-switch-roms/action/pokemon-lets-go-pikachu-nsp-34"
   node scripts/nswpedia_scraper.cjs "https://nintendo-roms.com/rom/super-mario-odyssey-rom-nsp-free-download/"
+  node scripts/nswpedia_scraper.cjs "https://nxbrew.net/donkey-kong-bananza-switch-nsp-nintendo-switch-port/"
 
   # 2. Scrape AND Download files to disk:
   node scripts/nswpedia_scraper.cjs "Pokemon Let's Go Pikachu" --download all
