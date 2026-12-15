@@ -1,54 +1,41 @@
 #!/usr/bin/env node
 
 /**
- * Switch Emulators Link Refresher & Site Sync (own download host)
- *
+ * Switch Emulators Permanent Link Refresher & Site Sync
+ * 
  * Flow:
  * 1. Fetches current Switch emulators and releases from website API (/api/v1/emulators/sync/list).
- * 2. Connects to your FTP download host and walks Nintendo_Switch/Emulators/<Name>/.
- * 3. Builds the permanent public host URL for every release file that exists there
- *    (recursively, so versioned folders such as .../<Name>/<Version>/<file> are found too).
- * 4. Updates the website database (/api/v1/emulators/sync/save-release) with those links,
- *    replacing any leftover AbreHamrahi / eshterak.cloud URL.
- *
- * Usage:
- *   node refresh_emulator_links.cjs --dry-run     # only print what would change
- *   node refresh_emulator_links.cjs               # live DB update
+ * 2. Connects to AbreHamrahi Cloud and navigates through emulator folders.
+ * 3. Creates permanent public links (/o/public/{id}/) for all emulator releases on AbreHamrahi.
+ * 4. Updates the website database (/api/v1/emulators/sync/save-release) with permanent public links.
  */
 
 const https = require('https');
 const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const { getAccessToken, resolveFolderPath, findExistingFileInHamrahi, createPublicLink } = require('./hamrahi_uploader.cjs');
 
-const {
-    checkFtpConnection,
-    listRemoteNames,
-    isRemoteFile,
-    remoteFileSize,
-    publicUrlFor,
-    remoteDirFor,
-    formatSize
-} = require('./ftp_emulator_uploader.cjs');
-
-// Parse CLI flags (supports both --key value and --key=value)
+// Parse CLI flags
 const args = process.argv.slice(2);
 const params = {};
 for (let i = 0; i < args.length; i++) {
-    if (!args[i].startsWith('--')) continue;
-
-    const raw = args[i].substring(2);
-    if (raw.includes('=')) {
-        const eq = raw.indexOf('=');
-        params[raw.substring(0, eq)] = raw.substring(eq + 1);
-    } else {
+    if (args[i].startsWith('--')) {
+        const key = args[i].substring(2);
         const val = args[i + 1] && !args[i + 1].startsWith('--') ? args[++i] : true;
-        params[raw] = val;
+        params[key] = val;
     }
 }
 
 const API_BASE_URL = (params['api-url'] || process.env.SITE_URL || process.env.APP_URL || '').replace(/\/$/, '');
 const SYNC_TOKEN = params['api-token'] || process.env.SYNC_API_TOKEN || '';
+const REFRESH_TOKEN = params['refresh-token'] || process.env.ABREHAMRAHI_REFRESH_TOKEN;
 const DRY_RUN = params['dry-run'] === true;
-const MAX_DEPTH = parseInt(params['max-depth'] || '4', 10) || 4;
+
+if (!REFRESH_TOKEN) {
+    console.error('❌ Error: Missing ABREHAMRAHI_REFRESH_TOKEN env variable or --refresh-token flag.');
+    process.exit(1);
+}
 
 function requestSite(endpoint, method = 'GET', data = null) {
     return new Promise((resolve, reject) => {
@@ -65,7 +52,7 @@ function requestSite(endpoint, method = 'GET', data = null) {
             method: method,
             headers: {
                 'Accept': 'application/json',
-                'User-Agent': 'Emulator-Host-Link-Refresh/2.0',
+                'User-Agent': 'Emulator-Permanent-Sync/1.0',
                 'X-SYNC-TOKEN': SYNC_TOKEN,
                 ...(bodyString ? {
                     'Content-Type': 'application/json',
@@ -101,46 +88,17 @@ function requestSite(endpoint, method = 'GET', data = null) {
     });
 }
 
-/**
- * Walk a remote folder and collect { fileName, size, public_url } for every file.
- */
-function collectRemoteFiles(folderPath, depth = 0) {
-    const files = [];
-    if (depth > MAX_DEPTH) return files;
-
-    const remoteDir = remoteDirFor(folderPath);
-    const entries = Array.from(listRemoteNames(remoteDir, { fresh: true }));
-
-    for (const entry of entries) {
-        if (isRemoteFile(remoteDir, entry)) {
-            files.push({
-                fileName: entry,
-                size: remoteFileSize(remoteDir, entry),
-                public_url: publicUrlFor(folderPath, entry)
-            });
-        } else {
-            files.push(...collectRemoteFiles(`${folderPath}/${entry}`, depth + 1));
-        }
-    }
-
-    return files;
-}
 
 async function main() {
     console.log('===========================================================');
-    console.log('🎮 Emulator Link Refresher & Sync (own download host)');
+    console.log('🎮 Emulator Permanent Link Refresher & Sync');
     console.log(`🌐 Site URL: ${API_BASE_URL}`);
     console.log(`🔒 Mode: ${DRY_RUN ? 'DRY-RUN (No DB updates)' : 'LIVE SYNC'}`);
     console.log('===========================================================\n');
 
-    console.log('🔑 Checking FTP connection to the download host...');
-    try {
-        checkFtpConnection();
-    } catch (err) {
-        console.error(`❌ ${err.message}`);
-        process.exit(1);
-    }
-    console.log('✅ FTP connection OK!\n');
+    console.log('🔑 Authenticating with AbreHamrahi...');
+    const accessToken = await getAccessToken(REFRESH_TOKEN);
+    console.log('✅ Authenticated successfully!\n');
 
     console.log('📡 Fetching list of emulators from website...');
     const emuListRes = await requestSite('/api/v1/emulators/sync/list');
@@ -161,14 +119,15 @@ async function main() {
         console.log(`🕹️ Processing Emulator: ${emu.name} (${emu.slug})`);
 
         const folderPath = `Nintendo_Switch/Emulators/${emu.name.replace(/[^a-zA-Z0-9_\-]/g, '_')}`;
-        console.log(`📂 Host folder: "${remoteDirFor(folderPath)}"`);
+        console.log(`📂 Resolving AbreHamrahi folder: "${folderPath}"...`);
 
-        const hostFiles = collectRemoteFiles(folderPath);
-        if (hostFiles.length === 0) {
-            console.warn(`   ⚠️ No files found on the host for "${folderPath}". Skipping.`);
+        let folderId = null;
+        try {
+            folderId = await resolveFolderPath(accessToken, folderPath, REFRESH_TOKEN);
+        } catch (e) {
+            console.warn(`   ⚠️ Folder "${folderPath}" could not be resolved. Skipping.`);
             continue;
         }
-        console.log(`   📦 ${hostFiles.length} file(s) found on host.`);
 
         const releases = emu.releases || [];
         for (const rel of releases) {
@@ -180,71 +139,55 @@ async function main() {
             console.log(`\n   📦 Release: ${fileName} [${platform} - ${arch}]`);
             console.log(`      Current URL: ${rel.download_url}`);
 
-            // Exact name first, then the normalized remote name
-            const match = hostFiles.find(f => f.fileName === fileName)
-                || hostFiles.find(f => f.fileName.toLowerCase() === String(fileName).toLowerCase());
-
-            if (!match) {
-                console.warn(`   ⚠️ File "${fileName}" not found on the host. Skipping.`);
+            console.log(`   🔗 Searching file in AbreHamrahi folder and generating permanent public link...`);
+            let permanentUrl = null;
+            try {
+                const existingFile = await findExistingFileInHamrahi(accessToken, folderId, [fileName], REFRESH_TOKEN);
+                if (existingFile && existingFile.public_url) {
+                    permanentUrl = existingFile.public_url;
+                    console.log(`   ✨ Permanent Public Link: ${permanentUrl}`);
+                } else {
+                    console.warn(`   ⚠️ File "${fileName}" not found in AbreHamrahi folder. Skipping.`);
+                    continue;
+                }
+            } catch (err) {
+                console.error(`   ❌ Failed to create/retrieve public link: ${err.message}`);
                 continue;
             }
 
-            const hostUrl = match.public_url;
-            console.log(`   ✨ Host Public Link: ${hostUrl}`);
-
-            if (rel.download_url === hostUrl) {
-                console.log('   ✅ Database already points to this host link.');
-                continue;
-            }
-
-            if (DRY_RUN) {
-                summaryResults.push({
-                    emulator: emu.name,
-                    platform,
-                    fileName,
-                    status: 'would update',
-                    url: hostUrl
+            if (!DRY_RUN) {
+                console.log(`   💾 Updating release link in website database...`);
+                const saveRes = await requestSite('/api/v1/emulators/sync/save-release', 'POST', {
+                    emulator_slug: emu.slug,
+                    version: version,
+                    platform: platform,
+                    architecture: arch,
+                    file_name: fileName,
+                    file_size: rel.file_size || '10 MB',
+                    file_size_bytes: rel.file_size_bytes || 0,
+                    download_url: permanentUrl
                 });
-                continue;
-            }
 
-            console.log(`   💾 Updating release link in website database...`);
-            const saveRes = await requestSite('/api/v1/emulators/sync/save-release', 'POST', {
-                emulator_slug: emu.slug,
-                version: version,
-                platform: platform,
-                architecture: arch,
-                file_name: fileName,
-                file_size: match.size ? formatSize(match.size) : (rel.file_size || '10 MB'),
-                file_size_bytes: match.size || rel.file_size_bytes || 0,
-                download_url: hostUrl
-            });
-
-            if (saveRes.status === 200) {
-                console.log(`   ✅ Database updated for ${emu.name} [${platform}]!`);
-                summaryResults.push({
-                    emulator: emu.name,
-                    platform,
-                    fileName,
-                    status: 'updated',
-                    url: hostUrl
-                });
-            } else {
-                console.warn(`   ⚠️ Site API response (${saveRes.status}):`, saveRes.data);
+                if (saveRes.status === 200) {
+                    console.log(`   ✅ Database updated for ${emu.name} [${platform}]!`);
+                    summaryResults.push({
+                        emulator: emu.name,
+                        platform: platform,
+                        fileName: fileName,
+                        status: 'Updated',
+                        url: permanentUrl
+                    });
+                } else {
+                    console.warn(`   ⚠️ Site API response (${saveRes.status}):`, saveRes.data);
+                }
             }
         }
     }
 
     console.log('\n===========================================================');
-    console.log(DRY_RUN ? '🧪 DRY-RUN COMPLETE (no DB updates)' : '🎉 EMULATORS HOST LINK REFRESH COMPLETED!');
+    console.log('🎉 EMULATORS PERMANENT LINK REFRESH COMPLETED!');
     console.log('===========================================================');
-    console.table(summaryResults.map(r => ({
-        'شبیه‌ساز': r.emulator,
-        'پلتفرم': r.platform,
-        'فایل': r.fileName,
-        'وضعیت': r.status,
-        'لینک': r.url.length > 45 ? r.url.substring(0, 42) + '...' : r.url
-    })));
+    console.table(summaryResults);
 }
 
 if (require.main === module) {

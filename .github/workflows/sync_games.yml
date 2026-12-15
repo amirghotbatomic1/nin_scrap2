@@ -1,4 +1,4 @@
-name: 🎮 Switch Games to Shared Host (FTP) Sync Worker
+name: 🎮 Switch Games to AbreHamrahi Sync Worker
 
 on:
   schedule:
@@ -38,15 +38,10 @@ on:
           - 'Nintendo Switch'
           - 'Nintendo Switch 2'
           - 'Homebrew'
-      part_size_mb:
-        description: '📦 حجم هر پارت به مگابایت (پیش‌فرض: ۲۰۴۸ یعنی ۲ گیگ)'
-        required: false
-        default: '2048'
-        type: string
 
 jobs:
   sync-games:
-    name: 🚀 Download Switch ROM & Upload to Shared Host
+    name: 🚀 Download Switch ROM & Upload to AbreHamrahi
     runs-on: ubuntu-latest
     timeout-minutes: 180
 
@@ -80,24 +75,9 @@ jobs:
         env:
           SITE_URL: ${{ vars.SITE_URL || secrets.SITE_URL }}
           SYNC_API_TOKEN: ${{ secrets.SYNC_API_TOKEN || vars.SYNC_API_TOKEN }}
+          ABREHAMRAHI_REFRESH_TOKEN: ${{ secrets.ABREHAMRAHI_REFRESH_TOKEN }}
           ZIP_PASSWORD: ${{ vars.ZIP_PASSWORD || secrets.ZIP_PASSWORD }}
           RAW_BATCH_INPUT: ${{ github.event.inputs.batch_games }}
-          HOST_UPLOAD_URL: ${{ vars.HOST_UPLOAD_URL || secrets.HOST_UPLOAD_URL }}
-          HOST_UPLOAD_TOKEN: ${{ secrets.HOST_UPLOAD_TOKEN || vars.HOST_UPLOAD_TOKEN }}
-          HOST_UPLOAD_CHUNK_MB: ${{ vars.HOST_UPLOAD_CHUNK_MB || secrets.HOST_UPLOAD_CHUNK_MB }}
-          HOST_UPLOAD_CONCURRENCY: ${{ vars.HOST_UPLOAD_CONCURRENCY || secrets.HOST_UPLOAD_CONCURRENCY }}
-          HOST_UPLOAD_RETRIES: ${{ vars.HOST_UPLOAD_RETRIES || secrets.HOST_UPLOAD_RETRIES }}
-          FTP_HOST: ${{ secrets.FTP_HOST }}
-          FTP_USER: ${{ secrets.FTP_USER }}
-          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
-          FTP_PORT: ${{ secrets.FTP_PORT }}
-          FTP_SECURE: ${{ secrets.FTP_SECURE }}
-          FTP_DISABLE_EPSV: ${{ secrets.FTP_DISABLE_EPSV }}
-          FTP_ACTIVE: ${{ secrets.FTP_ACTIVE }}
-          FTP_MAX_ATTEMPTS: ${{ secrets.FTP_MAX_ATTEMPTS }}
-          FTP_GAMES_REMOTE_DIR: ${{ secrets.FTP_GAMES_REMOTE_DIR }}
-          FTP_GAMES_PUBLIC_URL: ${{ secrets.FTP_GAMES_PUBLIC_URL }}
-          RAW_PART_SIZE_MB: ${{ github.event.inputs.part_size_mb }}
         run: |
           CMD="node sync_games.cjs"
 
@@ -132,16 +112,12 @@ jobs:
             CMD="$CMD --platform \"${{ github.event.inputs.platform }}\""
           fi
 
-          if [ -n "$RAW_PART_SIZE_MB" ]; then
-            CMD="$CMD --part-size-mb \"$RAW_PART_SIZE_MB\""
-          fi
-
           echo "🚀 Executing pipeline..."
           eval $CMD
 
       - name: 📋 Display Summary
         if: always()
         run: |
-          echo "### 🎮 انتقال بازی نینتندو سوییچ به هاست دانلود (FTP) انجام شد!" >> $GITHUB_STEP_SUMMARY
+          echo "### 🎮 انتقال بازی نینتندو سوییچ به ابر همراهی انجام شد!" >> $GITHUB_STEP_SUMMARY
           echo "- **زمان اجرا:** $(date -u)" >> $GITHUB_STEP_SUMMARY
           echo "- **وضعیت:** با موفقیت پردازش شد و لینک‌ها به سایت ارسال گردید." >> $GITHUB_STEP_SUMMARY
