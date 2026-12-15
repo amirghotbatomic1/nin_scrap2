@@ -1,16 +1,38 @@
-name: 🔄 Daily Auto-Sync Emulator Releases (Lichii, Fritchii, Eden NX2, BananaNative)
+name: 🔄 Daily Auto-Sync Emulator Releases -> Own Download Host (FTP)
 
 on:
   schedule:
     # Run everyday at 04:00 UTC (07:30 Iran Standard Time)
     - cron: '0 4 * * *'
   workflow_dispatch:
+    inputs:
+      environment:
+        description: '🌍 نام GitHub Environment (اگر سکرت‌ها در Environment تعریف شده‌اند)'
+        required: false
+        type: string
+      dry_run:
+        description: '🧪 حالت آزمایشی: فقط برنامه را نشان بده، دانلود/آپلود نکن'
+        required: false
+        default: false
+        type: boolean
+      only:
+        description: '🎯 فقط یک شبیه‌ساز (lichii / fritchii / eden-nx2-android / banananative)'
+        required: false
+        type: string
+      no_cleanup:
+        description: '🧹 نسخه‌های قبلی روی هاست حذف نشوند'
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   check-and-sync-emulators:
-    name: 🚀 Check Releases, Download & Upload to AbreHamrahi
+    name: 🚀 Check Releases, Download & Upload to FTP Host
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    # Empty value = no environment. Set the `environment` input when the FTP secrets
+    # are stored as Environment secrets instead of repository secrets.
+    environment: ${{ github.event.inputs.environment }}
 
     steps:
       - name: 📥 Checkout Repository
@@ -28,12 +50,69 @@ jobs:
 
       - name: ⚡ Run Emulator Auto-Sync & Version Cleanup
         env:
-          ABREHAMRAHI_REFRESH_TOKEN: ${{ secrets.ABREHAMRAHI_REFRESH_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SITE_URL: ${{ secrets.SITE_URL }}
-          SYNC_API_TOKEN: ${{ secrets.SYNC_API_TOKEN }}
+          SITE_URL: ${{ secrets.SITE_URL || vars.SITE_URL }}
+          SYNC_API_TOKEN: ${{ secrets.SYNC_API_TOKEN || vars.SYNC_API_TOKEN }}
+
+          # --- Own download host (FTP) ---
+          # Exactly the same secret names the YouTube video worker (sync_videos.yml) uses,
+          # so the FTP credentials already configured for videos work here unchanged.
+          FTP_HOST: ${{ secrets.FTP_HOST || vars.FTP_HOST }}
+          FTP_USER: ${{ secrets.FTP_USER || vars.FTP_USER }}
+          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD || vars.FTP_PASSWORD }}
+          FTP_PORT: ${{ secrets.FTP_PORT || vars.FTP_PORT }}
+          FTP_REMOTE_DIR: ${{ secrets.FTP_REMOTE_DIR || vars.FTP_REMOTE_DIR }}
+          FTP_PUBLIC_URL: ${{ secrets.FTP_PUBLIC_URL || vars.FTP_PUBLIC_URL }}
+          FTP_SECURE: ${{ secrets.FTP_SECURE || vars.FTP_SECURE }}
+
+          # Optional emulator-only overrides. Leave them empty to reuse the video values;
+          # files then land in <FTP_REMOTE_DIR>/Nintendo_Switch/Emulators/...
+          FTP_EMULATORS_REMOTE_DIR: ${{ secrets.FTP_EMULATORS_REMOTE_DIR || vars.FTP_EMULATORS_REMOTE_DIR }}
+          FTP_EMULATORS_PUBLIC_URL: ${{ secrets.FTP_EMULATORS_PUBLIC_URL || vars.FTP_EMULATORS_PUBLIC_URL }}
+          FTP_DISABLE_EPSV: ${{ secrets.FTP_DISABLE_EPSV || vars.FTP_DISABLE_EPSV }}
+          FTP_ACTIVE: ${{ secrets.FTP_ACTIVE || vars.FTP_ACTIVE }}
+          FTP_MAX_ATTEMPTS: ${{ secrets.FTP_MAX_ATTEMPTS || vars.FTP_MAX_ATTEMPTS }}
         run: |
           if [ -d "scripts/youtube-downloader" ]; then
             cd scripts/youtube-downloader
           fi
-          node auto_sync_emulator_releases.cjs
+
+          report() {
+            local name="$1"
+            local value="${!1}"
+            if [ -z "$value" ]; then
+              echo "  ⚪ $name (empty)"
+            else
+              echo "  ✅ $name set (${#value} chars)"
+            fi
+          }
+
+          echo "── FTP configuration received by the job ──"
+          for v in FTP_HOST FTP_USER FTP_PASSWORD FTP_PORT FTP_SECURE FTP_REMOTE_DIR FTP_PUBLIC_URL FTP_EMULATORS_REMOTE_DIR FTP_EMULATORS_PUBLIC_URL; do
+            report "$v"
+          done
+          echo "───────────────────────────────────────────"
+
+          if [ -z "$FTP_HOST" ] || [ -z "$FTP_USER" ] || [ -z "$FTP_PASSWORD" ]; then
+            echo "::error title=FTP secrets not visible to this job::One of FTP_HOST / FTP_USER / FTP_PASSWORD is empty."
+            echo "Fix it with one of these:"
+            echo "  1) Settings → Secrets and variables → Actions → Repository secrets: add FTP_HOST, FTP_USER, FTP_PASSWORD (same names as the video worker)."
+            echo "  2) If they are Environment secrets, re-run this workflow and set the 'environment' input to that environment name."
+            echo "  3) If you added them as Variables (not Secrets), the workflow already reads vars.* as well."
+            exit 1
+          fi
+
+          CMD="node auto_sync_emulator_releases.cjs"
+
+          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
+            CMD="$CMD --dry-run"
+          fi
+          if [ -n "${{ github.event.inputs.only }}" ]; then
+            CMD="$CMD --only=${{ github.event.inputs.only }}"
+          fi
+          if [ "${{ github.event.inputs.no_cleanup }}" = "true" ]; then
+            CMD="$CMD --no-cleanup"
+          fi
+
+          echo "Executing: $CMD"
+          eval $CMD

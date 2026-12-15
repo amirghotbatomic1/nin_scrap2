@@ -78,6 +78,8 @@ const FTP_MAX_ATTEMPTS = parseInt(firstEnv('FTP_MAX_ATTEMPTS') || '3', 10) || 3;
 
 // Listing of a remote folder is cached for the run, and dropped after an upload/delete
 const remoteListingCache = new Map();
+// Same, but with type + size parsed from LIST (used by cleanup)
+const remoteDetailCache = new Map();
 
 function hasFtpConfig() {
     return Boolean(FTP_HOST && FTP_USER && FTP_PASSWORD);
@@ -194,6 +196,8 @@ function curlBaseArgs() {
         '-sS',
         '--user', `${FTP_USER}:${FTP_PASSWORD}`,
         '--connect-timeout', '30',
+        // Small control commands (CWD/MKD/SIZE) should not wait on Nagle + delayed ACK
+        '--tcp-nodelay',
         '--retry', '3',
         '--retry-delay', '5'
     ];
@@ -267,6 +271,56 @@ function listRemoteNames(remoteDir, { fresh = false } = {}) {
 
     remoteListingCache.set(remoteDir, names);
     return names;
+}
+
+/**
+ * Parse a UNIX-style `ls -l` FTP LIST response into { name, type, size } entries.
+ * Returns [] when the server uses a different listing format.
+ */
+function parseListOutput(text) {
+    const entries = [];
+    const lineRe = /^([d-])[rwxsStT-]{9}\S*\s+\d+\s+\S+\s+\S+\s+(\d+)\s+(?:[A-Za-z]{3}\s+\d+\s+[\d:]+|\d{4}-\d{2}-\d{2}\s+[\d:]+)\s+(.+)$/;
+
+    for (const raw of String(text || '').split(/\r?\n/)) {
+        const line = raw.trim();
+        if (!line) continue;
+        const m = line.match(lineRe);
+        if (!m) continue;
+        entries.push({
+            name: m[3].trim(),
+            type: m[1] === 'd' ? 'folder' : 'file',
+            size: parseInt(m[2], 10)
+        });
+    }
+
+    return entries;
+}
+
+/**
+ * Folder content with types and sizes in ONE connection (LIST). Falls back to
+ * name-only listing + SIZE calls when the server's LIST format is unknown.
+ */
+function listRemoteEntries(remoteDir, { fresh = false } = {}) {
+    const cacheKey = `detail::${remoteDir}`;
+    if (!fresh && remoteDetailCache.has(cacheKey)) return remoteDetailCache.get(cacheKey);
+
+    let entries = [];
+    try {
+        entries = parseListOutput(runCurl([...curlBaseArgs(), ftpUrl(remoteDir)]));
+    } catch (err) {
+        entries = [];
+    }
+
+    if (entries.length === 0) {
+        const names = listRemoteNames(remoteDir, { fresh: true });
+        for (const name of names) {
+            const size = remoteFileSize(remoteDir, name);
+            entries.push({ name, type: size === null ? 'folder' : 'file', size: size || 0 });
+        }
+    }
+
+    remoteDetailCache.set(cacheKey, entries);
+    return entries;
 }
 
 /**
@@ -357,18 +411,35 @@ async function uploadFile(folderPath, filePath, fileName, options = {}) {
             await sleep(5000);
         }
 
+        // On a retry, continue from the bytes already on the host instead of
+        // restarting a multi-hundred-MB upload from zero (curl -C - -> APPE).
+        let resume = false;
+        if (attempt > 1) {
+            const remoteSoFar = remoteFileSize(remoteDir, targetName);
+            if (remoteSoFar !== null && remoteSoFar > 0 && remoteSoFar < localSize) {
+                resume = true;
+                console.log(`    ⏯️ Resuming from ${formatSize(remoteSoFar)} (${Math.round((remoteSoFar / localSize) * 100)}% already on host)`);
+            }
+        }
+
         const startedAt = Date.now();
+        let stats = null;
         try {
-            await runCurlUpload(filePath, ftpUrl(remoteDir, targetName));
+            stats = await runCurlUpload(filePath, ftpUrl(remoteDir, targetName), { resume });
         } catch (uploadErr) {
             lastError = uploadErr;
             continue;
         }
 
-        // The folder now holds a new file, so the cached listing is stale
-        remoteListingCache.delete(remoteDir);
+        // The folder now holds a new file: keep the cached listing in sync
+        const cachedNames = remoteListingCache.get(remoteDir);
+        if (cachedNames) cachedNames.add(targetName);
+        else remoteListingCache.delete(remoteDir);
+        remoteDetailCache.delete(`detail::${remoteDir}`);
 
+        const verifyStartedAt = Date.now();
         const uploadedSize = remoteFileSize(remoteDir, targetName);
+        const verifySeconds = (Date.now() - verifyStartedAt) / 1000;
         if (uploadedSize === null) {
             lastError = new Error('Upload finished but the size on the host could not be verified (SIZE command failed).');
             continue;
@@ -379,8 +450,17 @@ async function uploadFile(folderPath, filePath, fileName, options = {}) {
             continue;
         }
 
-        const seconds = Math.max(1, (Date.now() - startedAt) / 1000);
-        console.log(`    ✅ Uploaded "${targetName}" (${formatSize(uploadedSize)}) in ${seconds.toFixed(1)}s ~ ${formatSize(uploadedSize / seconds)}/s`);
+        const seconds = Math.max(0.1, (Date.now() - startedAt) / 1000);
+        const parts = [];
+        if (stats) {
+            parts.push(`connect ${stats.timeConnect.toFixed(1)}s`);
+            parts.push(`transfer ${stats.timeTotal.toFixed(1)}s ~ ${formatSize(stats.speedUpload)}/s`);
+        }
+        parts.push(`verify ${verifySeconds.toFixed(1)}s`);
+        console.log(
+            `    ✅ Uploaded "${targetName}" (${formatSize(uploadedSize)}) in ${seconds.toFixed(1)}s ` +
+            `(${parts.join(', ')}) ~ ${formatSize(uploadedSize / seconds)}/s`
+        );
 
         return {
             name: targetName,
@@ -423,25 +503,44 @@ async function uploadFiles(folderPath, files, options = {}) {
     return { results, failures };
 }
 
-function runCurlUpload(filePath, targetUrl) {
+function runCurlUpload(filePath, targetUrl, options = {}) {
     return new Promise((resolve, reject) => {
         const args = [
             ...curlBaseArgs(),
             '--ftp-create-dirs',
             '--speed-limit', '4096',
-            '--speed-time', '300',
-            '-T', filePath,
-            targetUrl
+            '--speed-time', '300'
         ];
+
+        // -C - on FTP upload sends SIZE then APPE, continuing an interrupted transfer
+        if (options.resume) args.push('-C', '-');
+
+        args.push(
+            '-T', filePath,
+            // Machine-readable timing so the log shows where the time actually goes
+            '-w', '\n__FTP_STATS__ %{time_connect} %{time_appconnect} %{time_total} %{size_upload} %{speed_upload}',
+            targetUrl
+        );
 
         const child = spawn('curl', args, { stdio: ['ignore', 'pipe', 'pipe'] });
         let stderr = '';
+        let stdout = '';
 
+        child.stdout.on('data', chunk => { stdout += chunk.toString(); });
         child.stderr.on('data', chunk => { stderr += chunk.toString(); });
         child.on('error', reject);
         child.on('close', code => {
-            if (code === 0) return resolve();
-            reject(new Error(stderr.trim() || `curl exited with code ${code}`));
+            if (code !== 0) {
+                return reject(new Error(stderr.trim() || `curl exited with code ${code}`));
+            }
+            const m = stdout.match(/__FTP_STATS__\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+(\d+)\s+([\d.]+)/);
+            resolve(m ? {
+                timeConnect: parseFloat(m[1]),
+                timeAppConnect: parseFloat(m[2]),
+                timeTotal: parseFloat(m[3]),
+                sizeUpload: parseInt(m[4], 10),
+                speedUpload: parseFloat(m[5])
+            } : null);
         });
     });
 }
@@ -472,6 +571,7 @@ function deleteRemoteFile(remoteDir, fileName) {
     try {
         runQuoteCommand(remoteDir, 'DELE', fileName);
         remoteListingCache.delete(remoteDir);
+        remoteDetailCache.delete(`detail::${remoteDir}`);
         return true;
     } catch (err) {
         console.warn(`    ⚠️ Could not delete "${fileName}" on host: ${err.message}`);
@@ -480,18 +580,50 @@ function deleteRemoteFile(remoteDir, fileName) {
 }
 
 /**
+ * Delete many files of one folder in a SINGLE connection using repeated -Q DELE
+ * commands (one login + one round trip per command instead of one login each).
+ * Falls back to per-file deletion when the batch call fails.
+ */
+function deleteRemoteFiles(remoteDir, names) {
+    const list = (names || []).filter(Boolean);
+    if (list.length === 0) return { deleted: 0, failed: [] };
+
+    const absolute = list.map(name => `DELE /${remoteDir}/${name}`.replace(/\/+/g, '/'));
+    try {
+        const args = [...curlBaseArgs(), '--list-only'];
+        for (const cmd of absolute) args.push('-Q', cmd);
+        args.push(ftpUrl(remoteDir));
+        runCurl(args);
+        remoteListingCache.delete(remoteDir);
+        remoteDetailCache.delete(`detail::${remoteDir}`);
+        return { deleted: list.length, failed: [] };
+    } catch (batchErr) {
+        // One bad entry aborts the whole quote chain: retry one by one to keep the rest
+        const failed = [];
+        for (const name of list) {
+            if (!deleteRemoteFile(remoteDir, name)) failed.push(name);
+        }
+        return { deleted: list.length - failed.length, failed };
+    }
+}
+
+/**
  * Remove a remote folder with everything inside it (best effort, max 6 levels).
+ * Uses one LIST + one batched DELE + one RMD per folder instead of 2 connections per file.
  */
 function deleteRemoteFolder(remoteDir, depth = 0) {
     if (depth > 6) return false;
 
-    const names = Array.from(listRemoteNames(remoteDir, { fresh: true }));
-    for (const name of names) {
-        if (isRemoteFile(remoteDir, name)) {
-            deleteRemoteFile(remoteDir, name);
-        } else {
-            deleteRemoteFolder(`${remoteDir}/${name}`, depth + 1);
-        }
+    const entries = listRemoteEntries(remoteDir, { fresh: true });
+    const files = entries.filter(e => e.type === 'file').map(e => e.name);
+    const folders = entries.filter(e => e.type === 'folder').map(e => e.name);
+
+    if (files.length > 0) {
+        deleteRemoteFiles(remoteDir, files);
+    }
+
+    for (const folder of folders) {
+        deleteRemoteFolder(`${remoteDir}/${folder}`, depth + 1);
     }
 
     // RMD works on every server; RM is the Pure-FTPd recursive shortcut
@@ -500,6 +632,7 @@ function deleteRemoteFolder(remoteDir, depth = 0) {
             const absolutePath = `/${remoteDir}`.replace(/\/+/g, '/');
             runCurl([...curlBaseArgs(), '--list-only', '-Q', `${command} ${absolutePath}`, ftpUrl('')]);
             remoteListingCache.delete(remoteDir);
+            remoteDetailCache.delete(`detail::${remoteDir}`);
             return true;
         } catch (err) {
             if (command === 'RM') {
@@ -526,11 +659,13 @@ module.exports = {
     publicUrlFor,
     checkFtpConnection,
     listRemoteNames,
+    listRemoteEntries,
     remoteFileSize,
     isRemoteFile,
     findExistingFile,
     uploadFile,
     uploadFiles,
     deleteRemoteFile,
+    deleteRemoteFiles,
     deleteRemoteFolder
 };

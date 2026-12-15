@@ -34,8 +34,7 @@ const {
     checkFtpConnection,
     findExistingFile,
     uploadFile,
-    listRemoteNames,
-    isRemoteFile,
+    listRemoteEntries,
     deleteRemoteFolder,
     remoteDirFor,
     publicUrlFor,
@@ -302,7 +301,8 @@ function cleanupOldVersionsOnHost(baseFolder, currentVersionClean) {
     console.log(`    🧹 Checking for old versions on host (keeping: ${currentVersionClean})...`);
 
     const baseRemoteDir = remoteDirFor(baseFolder);
-    const entries = Array.from(listRemoteNames(baseRemoteDir, { fresh: true }));
+    // One LIST per folder (type + size included) instead of one SIZE connection per entry
+    const entries = listRemoteEntries(baseRemoteDir, { fresh: true });
 
     if (entries.length === 0) {
         console.log('    ℹ️ No folders found on host yet.');
@@ -311,15 +311,14 @@ function cleanupOldVersionsOnHost(baseFolder, currentVersionClean) {
 
     let removed = 0;
     for (const entry of entries) {
-        if (entry.trim().toLowerCase() === currentVersionClean.toLowerCase()) continue;
+        const entryName = entry.name.trim();
+        if (entryName.toLowerCase() === currentVersionClean.toLowerCase()) continue;
 
-        if (isRemoteFile(baseRemoteDir, entry)) {
-            // A stray file directly under the emulator folder: leave it alone
-            continue;
-        }
+        // A stray file directly under the emulator folder: leave it alone
+        if (entry.type !== 'folder') continue;
 
-        console.log(`    🗑️ Deleting outdated version folder from host: "${entry}"...`);
-        if (deleteRemoteFolder(`${baseRemoteDir}/${entry}`)) {
+        console.log(`    🗑️ Deleting outdated version folder from host: "${entryName}"...`);
+        if (deleteRemoteFolder(`${baseRemoteDir}/${entryName}`)) {
             removed++;
         }
     }

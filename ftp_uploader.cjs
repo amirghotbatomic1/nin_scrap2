@@ -76,7 +76,9 @@ function publicBaseUrl() {
     // that point at the blog instead of the download host.
     throw new Error(
         'Missing FTP_GAMES_PUBLIC_URL: set it to the public base URL of the download folder on your own host ' +
-        '(e.g. https://dl.yourdomain.ir/games).'
+        '(e.g. https://ninten2dl.ir/downloads). It must point to the SAME folder as FTP_GAMES_REMOTE_DIR ' +
+        '(e.g. FTP_GAMES_REMOTE_DIR=public_html/downloads -> FTP_GAMES_PUBLIC_URL=https://ninten2dl.ir/downloads), ' +
+        'otherwise the generated links will 404.'
     );
 }
 
@@ -140,6 +142,8 @@ function curlBaseArgs() {
         '-sS',
         '--user', `${FTP_USER}:${FTP_PASSWORD}`,
         '--connect-timeout', '30',
+        // Small control commands (CWD/MKD/SIZE) should not wait on Nagle + delayed ACK
+        '--tcp-nodelay',
         '--retry', '3',
         '--retry-delay', '5'
     ];
@@ -295,18 +299,34 @@ async function uploadFile(folderPath, filePath, fileName, options = {}) {
             await sleep(5000);
         }
 
+        // On a retry, continue from the bytes already on the host instead of
+        // restarting a multi-GB part from zero (curl -C - -> SIZE + APPE).
+        let resume = false;
+        if (attempt > 1) {
+            const remoteSoFar = remoteFileSize(remoteDir, targetName);
+            if (remoteSoFar !== null && remoteSoFar > 0 && remoteSoFar < localSize) {
+                resume = true;
+                console.log(`    ⏯️ Resuming from ${formatSize(remoteSoFar)} (${Math.round((remoteSoFar / localSize) * 100)}% already on host)`);
+            }
+        }
+
         const startedAt = Date.now();
+        let stats = null;
         try {
-            await runCurlUpload(filePath, ftpUrl(remoteDir, targetName));
+            stats = await runCurlUpload(filePath, ftpUrl(remoteDir, targetName), { resume });
         } catch (uploadErr) {
             lastError = uploadErr;
             continue;
         }
 
-        // The folder now holds a new file, so the cached listing is stale
-        remoteListingCache.delete(remoteDir);
+        // The folder now holds a new file: keep the cached listing in sync
+        const cachedNames = remoteListingCache.get(remoteDir);
+        if (cachedNames) cachedNames.add(targetName);
+        else remoteListingCache.delete(remoteDir);
 
+        const verifyStartedAt = Date.now();
         const uploadedSize = remoteFileSize(remoteDir, targetName);
+        const verifySeconds = (Date.now() - verifyStartedAt) / 1000;
         if (uploadedSize === null) {
             lastError = new Error('Upload finished but the size on the host could not be verified (SIZE command failed).');
             continue;
@@ -317,8 +337,17 @@ async function uploadFile(folderPath, filePath, fileName, options = {}) {
             continue;
         }
 
-        const seconds = Math.max(1, (Date.now() - startedAt) / 1000);
-        console.log(`    ✅ Uploaded "${targetName}" (${formatSize(uploadedSize)}) in ${seconds.toFixed(1)}s ~ ${formatSize(uploadedSize / seconds)}/s`);
+        const seconds = Math.max(0.1, (Date.now() - startedAt) / 1000);
+        const parts = [];
+        if (stats) {
+            parts.push(`connect ${stats.timeConnect.toFixed(1)}s`);
+            parts.push(`transfer ${stats.timeTotal.toFixed(1)}s ~ ${formatSize(stats.speedUpload)}/s`);
+        }
+        parts.push(`verify ${verifySeconds.toFixed(1)}s`);
+        console.log(
+            `    ✅ Uploaded "${targetName}" (${formatSize(uploadedSize)}) in ${seconds.toFixed(1)}s ` +
+            `(${parts.join(', ')}) ~ ${formatSize(uploadedSize / seconds)}/s`
+        );
 
         return {
             name: targetName,
@@ -361,25 +390,44 @@ async function uploadFiles(folderPath, files, options = {}) {
     return { results, failures };
 }
 
-function runCurlUpload(filePath, targetUrl) {
+function runCurlUpload(filePath, targetUrl, options = {}) {
     return new Promise((resolve, reject) => {
         const args = [
             ...curlBaseArgs(),
             '--ftp-create-dirs',
             '--speed-limit', '4096',
-            '--speed-time', '300',
-            '-T', filePath,
-            targetUrl
+            '--speed-time', '300'
         ];
+
+        // -C - on FTP upload sends SIZE then APPE, continuing an interrupted transfer
+        if (options.resume) args.push('-C', '-');
+
+        args.push(
+            '-T', filePath,
+            // Machine-readable timing so the log shows where the time actually goes
+            '-w', '\n__FTP_STATS__ %{time_connect} %{time_appconnect} %{time_total} %{size_upload} %{speed_upload}',
+            targetUrl
+        );
 
         const child = spawn('curl', args, { stdio: ['ignore', 'pipe', 'pipe'] });
         let stderr = '';
+        let stdout = '';
 
+        child.stdout.on('data', chunk => { stdout += chunk.toString(); });
         child.stderr.on('data', chunk => { stderr += chunk.toString(); });
         child.on('error', reject);
         child.on('close', code => {
-            if (code === 0) return resolve();
-            reject(new Error(stderr.trim() || `curl exited with code ${code}`));
+            if (code !== 0) {
+                return reject(new Error(stderr.trim() || `curl exited with code ${code}`));
+            }
+            const m = stdout.match(/__FTP_STATS__\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+(\d+)\s+([\d.]+)/);
+            resolve(m ? {
+                timeConnect: parseFloat(m[1]),
+                timeAppConnect: parseFloat(m[2]),
+                timeTotal: parseFloat(m[3]),
+                sizeUpload: parseInt(m[4], 10),
+                speedUpload: parseFloat(m[5])
+            } : null);
         });
     });
 }
