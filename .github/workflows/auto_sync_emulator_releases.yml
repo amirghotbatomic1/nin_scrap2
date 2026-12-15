@@ -1,4 +1,4 @@
-name: 🔄 Daily Auto-Sync Emulator Releases (Lichii, Fritchii, Eden NX2, BananaNative)
+name: 🔄 Daily Auto-Sync Emulator Releases (Lichii, Fritchii, Eden NX2, BananaNative, Dusklight)
 
 on:
   schedule:

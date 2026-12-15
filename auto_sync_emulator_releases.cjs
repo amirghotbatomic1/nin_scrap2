@@ -8,6 +8,8 @@
  *  - Fritchii (https://github.com/Frizti/Fritchii/releases) -> Windows (x64), Linux (.AppImage), macOS (arm64)
  *  - Eden NX2 Android (https://git.eden-emu.dev/moceure/eden-nx2-android/releases) -> Android (.apk)
  *  - BananaNative (https://github.com/Raphix91/BananaNative/releases) -> Android (.apk)
+ *  - Dusklight (https://github.com/TwilitRealm/dusklight/releases) -> Windows (.zip x64/arm64), Linux (.AppImage x64/arm64),
+ *    macOS (.zip arm64/x64), Android (.apk), iOS (.ipa)
  * 
  * Features:
  *  1. Checks latest releases daily via GitHub / Forgejo APIs.
@@ -79,6 +81,16 @@ const EMULATOR_CONFIGS = [
         sourceType: 'github',
         repo: 'Raphix91/BananaNative',
         platforms: ['android']
+    },
+    {
+        name: 'Dusklight',
+        slug: 'dusklight',
+        sourceType: 'github',
+        repo: 'TwilitRealm/dusklight',
+        // One binary per OS is stored (DB keys releases by emulator + platform).
+        // Prefer x86_64 builds on Windows/Linux and Apple Silicon on macOS.
+        archPreference: { windows: 'x64', linux: 'x64', macos: 'arm64', android: 'arm64', ios: 'arm64' },
+        platforms: ['windows', 'linux', 'macos', 'android', 'ios']
     }
 ];
 
@@ -209,11 +221,21 @@ async function fetchLatestRelease(config) {
  * Categories requested:
  *  - Windows 64-bit (.zip, .exe, .msi, win, x64, 64)
  *  - Linux AppImage (.AppImage)
- *  - Mac arm (.dmg, .tar.gz, .zip, mac, osx, darwin, arm, arm64, aarch64, m1, apple)
+ *  - Mac (.dmg, .tar.gz, .zip, mac, osx, darwin, arm64, x86_64, intel, universal, m1, apple)
  *  - Android (.apk)
+ *  - iOS (.ipa)
  */
-function classifyAssets(assets, targetPlatforms) {
+function classifyAssets(assets, targetPlatforms, archPreference = {}) {
     const matched = [];
+
+    // Detect architecture token from an asset filename (arm64/arm64 vs x86_64/x64)
+    const detectArch = (fn) => {
+        const isArm = fn.includes('arm64') || fn.includes('aarch64') || fn.includes('arm');
+        const isX64 = fn.includes('x86_64') || fn.includes('x64') || fn.includes('amd64') || fn.includes('win64');
+        if (isArm && !isX64) return 'arm64';
+        if (isX64 && !isArm) return 'x64';
+        return isArm ? 'arm64' : 'x64';
+    };
 
     for (const asset of assets) {
         const fn = asset.name.toLowerCase();
@@ -226,64 +248,60 @@ function classifyAssets(assets, targetPlatforms) {
         // 1. Android APK
         if (targetPlatforms.includes('android')) {
             if (fn.endsWith('.apk') || (fn.includes('android') && (fn.endsWith('.zip') || fn.endsWith('.apk')))) {
-                matched.push({
-                    platform: 'android',
-                    arch: 'arm64',
-                    asset
-                });
+                matched.push({ platform: 'android', arch: detectArch(fn), asset });
                 continue;
             }
         }
 
-        // 2. Linux AppImage
+        // 2. iOS IPA (e.g. Dusklight-v2.0.3-ios-arm64.ipa)
+        if (targetPlatforms.includes('ios')) {
+            if (fn.endsWith('.ipa')) {
+                matched.push({ platform: 'ios', arch: detectArch(fn), asset });
+                continue;
+            }
+        }
+
+        // 3. Linux AppImage
         if (targetPlatforms.includes('linux')) {
             if (fn.endsWith('.appimage') || (fn.includes('.appimage.') && !fn.endsWith('.zsync'))) {
-                matched.push({
-                    platform: 'linux',
-                    arch: 'x64',
-                    asset
-                });
+                matched.push({ platform: 'linux', arch: detectArch(fn), asset });
                 continue;
             }
         }
 
-        // 3. macOS ARM (Apple Silicon / arm64)
+        // 4. macOS (Apple Silicon arm64 and Intel x86_64)
         if (targetPlatforms.includes('macos')) {
             const isMac = fn.includes('mac') || fn.includes('osx') || fn.includes('darwin') || fn.includes('apple');
+            const isBundled = fn.endsWith('.dmg') || fn.endsWith('.tar.gz') || fn.endsWith('.zip') || fn.endsWith('.7z');
             const isArm = fn.includes('arm64') || fn.includes('aarch64') || fn.includes('arm') || fn.includes('universal') || fn.includes('m1') || fn.includes('m2');
-            if (isMac && isArm && (fn.endsWith('.dmg') || fn.endsWith('.tar.gz') || fn.endsWith('.zip') || fn.endsWith('.7z'))) {
-                matched.push({
-                    platform: 'macos',
-                    arch: 'arm64',
-                    asset
-                });
+            const isX64 = fn.includes('x86_64') || fn.includes('x64') || fn.includes('intel');
+            if (isMac && isBundled && (isArm || isX64)) {
+                matched.push({ platform: 'macos', arch: detectArch(fn), asset });
                 continue;
             }
         }
 
-        // 4. Windows 64-bit
+        // 5. Windows 64-bit
         if (targetPlatforms.includes('windows')) {
             const isWin = fn.includes('win') || fn.includes('windows') || fn.includes('msvc');
             const is64 = fn.includes('x64') || fn.includes('x86_64') || fn.includes('64') || fn.includes('win64');
             const isExeOrArchive = fn.endsWith('.zip') || fn.endsWith('.7z') || fn.endsWith('.exe') || fn.endsWith('.msi');
             if (isWin && is64 && isExeOrArchive) {
-                matched.push({
-                    platform: 'windows',
-                    arch: 'x64',
-                    asset
-                });
+                matched.push({ platform: 'windows', arch: detectArch(fn), asset });
                 continue;
             }
         }
     }
 
-    // Deduplicate: Keep one primary asset per platform
+    // Deduplicate: keep one primary asset per platform, honoring archPreference when provided.
+    // Without a preference this preserves the original "first match wins" behavior.
     const deduplicated = [];
     for (const p of targetPlatforms) {
-        const found = matched.find(m => m.platform === p);
-        if (found) {
-            deduplicated.push(found);
-        }
+        const candidates = matched.filter(m => m.platform === p);
+        if (candidates.length === 0) continue;
+        const preferred = archPreference[p];
+        const chosen = (preferred && candidates.find(m => m.arch === preferred)) || candidates[0];
+        deduplicated.push(chosen);
     }
 
     return deduplicated;
@@ -473,7 +491,7 @@ async function main() {
             continue;
         }
 
-        const matchedAssets = classifyAssets(release.assets, emu.platforms);
+        const matchedAssets = classifyAssets(release.assets, emu.platforms, emu.archPreference || {});
         if (matchedAssets.length === 0) {
             console.warn(`   ⚠️ No matching target assets found for ${emu.name} (Platforms: ${emu.platforms.join(', ')}).`);
             continue;
