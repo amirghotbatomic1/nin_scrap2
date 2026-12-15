@@ -11,6 +11,9 @@ const path = require('path');
 
 const CHUNK_SIZE = 5242880; // 5MB standard chunk size for AbreHamrahi
 
+// AbreHamrahi moved from abrehamrahi.ir to eshterak.cloud; allow overriding via env.
+const HAMRAHI_HOST = (process.env.ABREHAMRAHI_HOST || process.env.HAMRAHI_HOST || 'eshterak.cloud').trim();
+
 function request(options, data = null, retries = 3, timeoutMs = 30000) {
     return new Promise((resolve, reject) => {
         let payload = null;
@@ -148,7 +151,7 @@ async function getAccessToken(tokenInput) {
     }
 
     const res = await request({
-        hostname: 'abrehamrahi.ir',
+        hostname: HAMRAHI_HOST,
         path: '/api/v2/profile/auth/token-refresh/',
         method: 'POST',
         headers: { 'Content-Type': 'application/json' }
@@ -175,7 +178,7 @@ async function createPublicLink(objId, accessToken, refreshToken = null, retries
 
     try {
         let linkRes = await request({
-            hostname: 'abrehamrahi.ir',
+            hostname: HAMRAHI_HOST,
             path: '/api/v2/sharing/public-link/create/',
             method: 'POST',
             headers: {
@@ -189,7 +192,7 @@ async function createPublicLink(objId, accessToken, refreshToken = null, retries
             console.log('🔄 AbreHamrahi token expired. Refreshing token...');
             activeToken = await getAccessToken(refreshToken);
             linkRes = await request({
-                hostname: 'abrehamrahi.ir',
+                hostname: HAMRAHI_HOST,
                 path: '/api/v2/sharing/public-link/create/',
                 method: 'POST',
                 headers: {
@@ -250,7 +253,7 @@ async function resolveFolderPath(accessToken, folderPath, refreshToken = null) {
             : '/api/v2/flat/list-objects/';
 
         let listRes = await request({
-            hostname: 'abrehamrahi.ir',
+            hostname: HAMRAHI_HOST,
             path: listPath,
             method: 'GET',
             headers: {
@@ -262,7 +265,7 @@ async function resolveFolderPath(accessToken, folderPath, refreshToken = null) {
         if ((listRes.status === 401 || (listRes.body && listRes.body.code === 'token_not_valid')) && refreshToken) {
             activeToken = await getAccessToken(refreshToken);
             listRes = await request({
-                hostname: 'abrehamrahi.ir',
+                hostname: HAMRAHI_HOST,
                 path: listPath,
                 method: 'GET',
                 headers: {
@@ -285,7 +288,7 @@ async function resolveFolderPath(accessToken, folderPath, refreshToken = null) {
             // 2. Create new folder
             console.log(`📁 Creating folder "${folderName}" (Parent ID: ${currentParentId || 'Root'})...`);
             let createRes = await request({
-                hostname: 'abrehamrahi.ir',
+                hostname: HAMRAHI_HOST,
                 path: '/api/v2/flat/create-folder/',
                 method: 'POST',
                 headers: {
@@ -301,7 +304,7 @@ async function resolveFolderPath(accessToken, folderPath, refreshToken = null) {
             if ((createRes.status === 401 || (createRes.body && createRes.body.code === 'token_not_valid')) && refreshToken) {
                 activeToken = await getAccessToken(refreshToken);
                 createRes = await request({
-                    hostname: 'abrehamrahi.ir',
+                    hostname: HAMRAHI_HOST,
                     path: '/api/v2/flat/create-folder/',
                     method: 'POST',
                     headers: {
@@ -345,7 +348,7 @@ async function findExistingFileInHamrahi(accessToken, folderId, fileNames, refre
         : '/api/v2/flat/list-objects/?page_size=100';
 
     let listRes = await request({
-        hostname: 'abrehamrahi.ir',
+        hostname: HAMRAHI_HOST,
         path: listPath,
         method: 'GET',
         headers: {
@@ -357,7 +360,7 @@ async function findExistingFileInHamrahi(accessToken, folderId, fileNames, refre
     if ((listRes.status === 401 || (listRes.body && listRes.body.code === 'token_not_valid')) && refreshToken) {
         activeToken = await getAccessToken(refreshToken);
         listRes = await request({
-            hostname: 'abrehamrahi.ir',
+            hostname: HAMRAHI_HOST,
             path: listPath,
             method: 'GET',
             headers: {
@@ -439,7 +442,7 @@ async function uploadFileToHamrahi(accessToken, filePath, parentFolderId = null,
 
     // 1. Start Upload
     let startRes = await request({
-        hostname: 'abrehamrahi.ir',
+        hostname: HAMRAHI_HOST,
         path: '/api/v2/flat/start-upload/',
         method: 'POST',
         headers: {
@@ -453,7 +456,7 @@ async function uploadFileToHamrahi(accessToken, filePath, parentFolderId = null,
         console.log('🔄 Token expired before start-upload. Refreshing token...');
         await refreshActiveToken();
         startRes = await request({
-            hostname: 'abrehamrahi.ir',
+            hostname: HAMRAHI_HOST,
             path: '/api/v2/flat/start-upload/',
             method: 'POST',
             headers: {
@@ -537,7 +540,7 @@ async function uploadFileToHamrahi(accessToken, filePath, parentFolderId = null,
     }
 
     let completeRes = await request({
-        hostname: 'abrehamrahi.ir',
+        hostname: HAMRAHI_HOST,
         path: '/api/v2/flat/complete-upload/',
         method: 'POST',
         headers: {
@@ -558,7 +561,7 @@ async function uploadFileToHamrahi(accessToken, filePath, parentFolderId = null,
         console.log('🔄 Access token expired. Refreshing token and retrying complete-upload...');
         await refreshActiveToken();
         completeRes = await request({
-            hostname: 'abrehamrahi.ir',
+            hostname: HAMRAHI_HOST,
             path: '/api/v2/flat/complete-upload/',
             method: 'POST',
             headers: {
@@ -614,7 +617,7 @@ async function deleteObjectInHamrahi(accessToken, objectId, refreshToken = null)
     let activeToken = accessToken;
 
     let delRes = await request({
-        hostname: 'abrehamrahi.ir',
+        hostname: HAMRAHI_HOST,
         path: `/api/v2/flat/delete-object/`,
         method: 'POST',
         headers: {
@@ -627,7 +630,7 @@ async function deleteObjectInHamrahi(accessToken, objectId, refreshToken = null)
     if ((delRes.status === 401 || (delRes.body && delRes.body.code === 'token_not_valid')) && refreshToken) {
         activeToken = await getAccessToken(refreshToken);
         delRes = await request({
-            hostname: 'abrehamrahi.ir',
+            hostname: HAMRAHI_HOST,
             path: `/api/v2/flat/delete-object/`,
             method: 'POST',
             headers: {

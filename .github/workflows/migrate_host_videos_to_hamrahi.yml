@@ -1,0 +1,96 @@
+name: 🎬 Move Download-Host Videos to AbreHamrahi
+
+# Run manually from the Actions tab. It uploads every video still served from
+# the download host (ninten2dl.ir by default) to eshterak.cloud and rewrites
+# the links stored in the Laravel database through the sync API.
+on:
+  workflow_dispatch:
+    inputs:
+      host:
+        description: 'Source host to migrate (only video URLs containing this host)'
+        required: false
+        default: 'ninten2dl.ir'
+        type: string
+      target_folder:
+        description: 'Destination folder on AbreHamrahi'
+        required: false
+        default: 'Videos'
+        type: string
+      limit:
+        description: 'Max number of videos to process (0 = all)'
+        required: false
+        default: '0'
+        type: string
+      types:
+        description: 'Comma-separated types: post,game_radar,game_download,instagram_post (empty = all)'
+        required: false
+        default: ''
+        type: string
+      concurrency:
+        description: 'Parallel chunk uploads per video (1-16)'
+        required: false
+        default: '4'
+        type: string
+      dry_run:
+        description: 'Preview what would be migrated without uploading or changing the DB'
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  migrate-host-videos:
+    name: 🚀 Copy videos to AbreHamrahi & update links
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Verify required secrets
+        env:
+          SITE_URL: ${{ secrets.SITE_URL }}
+          SYNC_API_TOKEN: ${{ secrets.SYNC_API_TOKEN }}
+          ABREHAMRAHI_REFRESH_TOKEN: ${{ secrets.ABREHAMRAHI_REFRESH_TOKEN }}
+        run: |
+          for name in SITE_URL SYNC_API_TOKEN ABREHAMRAHI_REFRESH_TOKEN; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Missing required secret: $name"
+              exit 1
+            fi
+          done
+
+      - name: Run migration
+        env:
+          SITE_URL: ${{ secrets.SITE_URL }}
+          SYNC_API_TOKEN: ${{ secrets.SYNC_API_TOKEN }}
+          ABREHAMRAHI_REFRESH_TOKEN: ${{ secrets.ABREHAMRAHI_REFRESH_TOKEN }}
+          INPUT_HOST: ${{ inputs.host }}
+          INPUT_FOLDER: ${{ inputs.target_folder }}
+          INPUT_LIMIT: ${{ inputs.limit }}
+          INPUT_TYPES: ${{ inputs.types }}
+          INPUT_CONCURRENCY: ${{ inputs.concurrency }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          cd scripts/youtube-downloader
+          node migrate_host_videos.cjs \
+            --host "$INPUT_HOST" \
+            --folder "$INPUT_FOLDER" \
+            --limit "$INPUT_LIMIT" \
+            --types "$INPUT_TYPES" \
+            --concurrency "$INPUT_CONCURRENCY" \
+            --dry-run "$INPUT_DRY_RUN"
+
+      - name: Show result
+        if: always()
+        run: |
+          echo "### ✅ فرآیند انتقال ویدیوهای هاست به ابر همراهی به پایان رسید" >> $GITHUB_STEP_SUMMARY
+          echo "- **زمان اجرا (UTC):** $(date -u)" >> $GITHUB_STEP_SUMMARY
+          echo "- **هاست مبدا:** ${{ inputs.host }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **پوشه مقصد:** ${{ inputs.target_folder }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **حالت آزمایشی:** ${{ inputs.dry_run }}" >> $GITHUB_STEP_SUMMARY
