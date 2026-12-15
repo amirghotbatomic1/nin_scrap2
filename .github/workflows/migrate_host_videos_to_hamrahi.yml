@@ -77,8 +77,33 @@ jobs:
           INPUT_CONCURRENCY: ${{ inputs.concurrency }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          cd scripts/youtube-downloader
-          node migrate_host_videos.cjs \
+          # The script may live at the repo root (dedicated workflows repo) or
+          # under scripts/youtube-downloader in the full application repo.
+          SCRIPT=""
+          for candidate in \
+            "migrate_host_videos.cjs" \
+            "scripts/youtube-downloader/migrate_host_videos.cjs" \
+            "youtube-downloader/migrate_host_videos.cjs"; do
+            if [ -f "$candidate" ]; then
+              SCRIPT="$candidate"
+              break
+            fi
+          done
+          if [ -z "$SCRIPT" ]; then
+            echo "::error::migrate_host_videos.cjs not found in the checked-out repo."
+            echo "Add migrate_host_videos.cjs and hamrahi_uploader.cjs to the repository root."
+            find . -maxdepth 4 -name 'migrate_host_videos.cjs' -o -name 'hamrahi_uploader.cjs' || true
+            exit 1
+          fi
+          echo "Using script: $SCRIPT"
+          SCRIPT_DIR=$(dirname "$SCRIPT")
+          if [ ! -f "$SCRIPT_DIR/hamrahi_uploader.cjs" ]; then
+            echo "::error::hamrahi_uploader.cjs is missing next to $SCRIPT."
+            echo "Copy both migrate_host_videos.cjs and hamrahi_uploader.cjs into the same directory."
+            exit 1
+          fi
+          cd "$SCRIPT_DIR"
+          node "$(basename "$SCRIPT")" \
             --host "$INPUT_HOST" \
             --folder "$INPUT_FOLDER" \
             --limit "$INPUT_LIMIT" \
