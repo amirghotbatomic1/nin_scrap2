@@ -583,17 +583,76 @@ function processAndValidateRomFile(filePath, destDir, isSwitch2 = false, isHomeb
         const hbExtractDir = path.join(destDir, `extract_hb_${Date.now()}`);
         fs.mkdirSync(hbExtractDir, { recursive: true });
 
-        // Plain extraction with graceful fallback to user password (some sources encrypt their archives)
+        // Multi-extractor fallback chain. p7zip on Ubuntu (16.02) lacks support for some
+        // ZIP compression methods (e.g. Deflate64 -> "ERROR: Unsupported Method"),
+        // but Info-ZIP `unzip` handles them.
+        const isZipFile = (p) => /\.zip$/i.test(p);
+
         const extractArchive = (archivePath, outDir) => {
+            const errors = [];
+            // 1) 7z (best general-purpose extractor)
             try {
                 execSync(`7z x -y -o"${outDir}" "${archivePath}"`, { stdio: 'pipe' });
-            } catch {
+                return;
+            } catch (e) {
+                errors.push(`7z: ${String(e.message).split('\n')[0]}`);
+            }
+            // 2) unzip for ZIP files (supports Deflate64 & legacy compression methods)
+            if (isZipFile(archivePath)) {
                 try {
-                    execSync(`rar x -o+ -y "${archivePath}" "${outDir}/"`, { stdio: 'pipe' });
-                } catch {
-                    execSync(`unrar x -o+ -y "${archivePath}" "${outDir}/"`, { stdio: 'pipe' });
+                    execSync(`unzip -o "${archivePath}" -d "${outDir}"`, { stdio: 'pipe' });
+                    console.log(`    🛠️ Extracted with unzip (7z reported unsupported method).`);
+                    return;
+                } catch (e) {
+                    errors.push(`unzip: ${String(e.message).split('\n')[0]}`);
                 }
             }
+            // 3) rar / unrar
+            try {
+                execSync(`rar x -o+ -y "${archivePath}" "${outDir}/"`, { stdio: 'pipe' });
+                return;
+            } catch (e) {
+                errors.push(`rar: ${String(e.message).split('\n')[0]}`);
+            }
+            try {
+                execSync(`unrar x -o+ -y "${archivePath}" "${outDir}/"`, { stdio: 'pipe' });
+                return;
+            } catch (e) {
+                errors.push(`unrar: ${String(e.message).split('\n')[0]}`);
+            }
+            throw new Error(`All extractors failed: ${errors.join(' | ')}`);
+        };
+
+        // Encrypted variant: tries password with every available extractor
+        const extractEncrypted = (archivePath, outDir) => {
+            const errors = [];
+            if (isZipFile(archivePath)) {
+                try {
+                    execSync(`unzip -o -P "${ZIP_PASSWORD}" "${archivePath}" -d "${outDir}"`, { stdio: 'pipe' });
+                    return;
+                } catch (e) {
+                    errors.push(`unzip -P: ${String(e.message).split('\n')[0]}`);
+                }
+            }
+            try {
+                execSync(`7z x -y -p"${ZIP_PASSWORD}" -o"${outDir}" "${archivePath}"`, { stdio: 'pipe' });
+                return;
+            } catch (e) {
+                errors.push(`7z -p: ${String(e.message).split('\n')[0]}`);
+            }
+            try {
+                execSync(`rar x -p"${ZIP_PASSWORD}" -o+ -y "${archivePath}" "${outDir}/"`, { stdio: 'pipe' });
+                return;
+            } catch (e) {
+                errors.push(`rar -p: ${String(e.message).split('\n')[0]}`);
+            }
+            try {
+                execSync(`unrar x -p"${ZIP_PASSWORD}" -o+ -y "${archivePath}" "${outDir}/"`, { stdio: 'pipe' });
+                return;
+            } catch (e) {
+                errors.push(`unrar -p: ${String(e.message).split('\n')[0]}`);
+            }
+            throw new Error(`All password-protected extractors failed: ${errors.join(' | ')}`);
         };
 
         try {
@@ -601,62 +660,14 @@ function processAndValidateRomFile(filePath, destDir, isSwitch2 = false, isHomeb
         } catch (hbErr) {
             if (ZIP_PASSWORD) {
                 console.log(`    🔐 Plain extraction failed, retrying with password '${ZIP_PASSWORD}'...`);
-                execSync(`7z x -y -p"${ZIP_PASSWORD}" -o"${hbExtractDir}" "${filePath}"`, { stdio: 'pipe' });
+                extractEncrypted(filePath, hbExtractDir);
             } else {
                 throw new Error(`Failed to extract Homebrew archive: ${hbErr.message}`);
             }
         }
 
-        // Extract any nested archives in place, until no archive remains (max 3 layers)
-        for (let depth = 0; depth < 3; depth++) {
-            const innerArchives = [];
-            const walkArchives = (dir) => {
-                for (const f of fs.readdirSync(dir)) {
-                    const fp = path.join(dir, f);
-                    const st = fs.statSync(fp);
-                    if (st.isDirectory()) {
-                        walkArchives(fp);
-                    } else {
-                        const m = inspectFileMagicBytes(fp);
-                        if (m.type === 'RAR' || m.type === '7Z' || m.type === 'ZIP') {
-                            innerArchives.push(fp);
-                        }
-                    }
-                }
-            };
-            walkArchives(hbExtractDir);
-
-            if (innerArchives.length === 0) break;
-
-            for (const innerArchive of innerArchives) {
-                console.log(`    📦 Extracting nested archive: "${path.basename(innerArchive)}"`);
-                const innerOut = `${innerArchive}_content`;
-                fs.mkdirSync(innerOut, { recursive: true });
-
-                try {
-                    extractArchive(innerArchive, innerOut);
-                } catch (innerErr) {
-                    if (ZIP_PASSWORD) {
-                        execSync(`7z x -y -p"${ZIP_PASSWORD}" -o"${innerOut}" "${innerArchive}"`, { stdio: 'pipe' });
-                    } else {
-                        throw new Error(`Failed to extract nested Homebrew archive "${path.basename(innerArchive)}": ${innerErr.message}`);
-                    }
-                }
-
-                try { fs.unlinkSync(innerArchive); } catch { }
-
-                // Hoist extracted content next to where the archive lived (structure preserved)
-                const innerEntries = fs.readdirSync(innerOut);
-                for (const entry of innerEntries) {
-                    let target = path.join(path.dirname(innerArchive), entry);
-                    if (fs.existsSync(target)) {
-                        target = path.join(path.dirname(innerArchive), `${path.basename(innerArchive).replace(/\.[^.]+$/, '')}_${entry}`);
-                    }
-                    fs.renameSync(path.join(innerOut, entry), target);
-                }
-                try { fs.rmdirSync(innerOut); } catch { }
-            }
-        }
+        // NOTE: Nested archives inside folders (e.g. media/Livery.zip) are intentionally
+        // LEFT COMPRESSED — only the downloaded source archive (first level) is extracted.
 
         // Flatten a single wrapper folder so repacking puts contents at archive root
         let finalDir = hbExtractDir;
