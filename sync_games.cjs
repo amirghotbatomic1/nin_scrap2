@@ -552,13 +552,127 @@ function inspectFileMagicBytes(filePath) {
  * Ensures the downloaded file is a valid raw Switch ROM (.nsp/.xci/.nsz/.nup).
  * If the downloaded file is an archive (.rar, .7z, .zip), it automatically extracts
  * the inner ROM file and returns the path to the extracted .nsp/.xci/.nup file.
+ *
+ * Homebrew mode (isHomebrew = true): the downloaded archive is extracted COMPLETELY
+ * (all files & folders, structure preserved, nested archives included) and the whole
+ * extracted directory is returned for repacking with the user's password.
  */
-function processAndValidateRomFile(filePath, destDir, isSwitch2 = false) {
+function processAndValidateRomFile(filePath, destDir, isSwitch2 = false, isHomebrew = false) {
     let magic = inspectFileMagicBytes(filePath);
     console.log(`    🔍 File format detection: ${magic.description} (${magic.type})`);
 
     if (magic.type === 'HTML') {
         throw new Error('Downloaded file is an HTML error page from storage server.');
+    }
+
+    // ------------------------------------------------------------------
+    // Homebrew platform: keep ALL files & folders, full structure.
+    // If the download is an archive -> extract everything and return the
+    // whole extracted directory so it gets repacked with the user password.
+    // ------------------------------------------------------------------
+    if (isHomebrew) {
+        const isArchive = magic.type === 'RAR' || magic.type === '7Z' || magic.type === 'ZIP';
+
+        if (!isArchive) {
+            console.log(`    🍺 Homebrew platform: file is not an archive, passing it through as-is for repacking.`);
+            return filePath;
+        }
+
+        console.log(`    🍺 Homebrew platform: extracting the FULL archive (all files & folders)...`);
+
+        const hbExtractDir = path.join(destDir, `extract_hb_${Date.now()}`);
+        fs.mkdirSync(hbExtractDir, { recursive: true });
+
+        // Plain extraction with graceful fallback to user password (some sources encrypt their archives)
+        const extractArchive = (archivePath, outDir) => {
+            try {
+                execSync(`7z x -y -o"${outDir}" "${archivePath}"`, { stdio: 'pipe' });
+            } catch {
+                try {
+                    execSync(`rar x -o+ -y "${archivePath}" "${outDir}/"`, { stdio: 'pipe' });
+                } catch {
+                    execSync(`unrar x -o+ -y "${archivePath}" "${outDir}/"`, { stdio: 'pipe' });
+                }
+            }
+        };
+
+        try {
+            extractArchive(filePath, hbExtractDir);
+        } catch (hbErr) {
+            if (ZIP_PASSWORD) {
+                console.log(`    🔐 Plain extraction failed, retrying with password '${ZIP_PASSWORD}'...`);
+                execSync(`7z x -y -p"${ZIP_PASSWORD}" -o"${hbExtractDir}" "${filePath}"`, { stdio: 'pipe' });
+            } else {
+                throw new Error(`Failed to extract Homebrew archive: ${hbErr.message}`);
+            }
+        }
+
+        // Extract any nested archives in place, until no archive remains (max 3 layers)
+        for (let depth = 0; depth < 3; depth++) {
+            const innerArchives = [];
+            const walkArchives = (dir) => {
+                for (const f of fs.readdirSync(dir)) {
+                    const fp = path.join(dir, f);
+                    const st = fs.statSync(fp);
+                    if (st.isDirectory()) {
+                        walkArchives(fp);
+                    } else {
+                        const m = inspectFileMagicBytes(fp);
+                        if (m.type === 'RAR' || m.type === '7Z' || m.type === 'ZIP') {
+                            innerArchives.push(fp);
+                        }
+                    }
+                }
+            };
+            walkArchives(hbExtractDir);
+
+            if (innerArchives.length === 0) break;
+
+            for (const innerArchive of innerArchives) {
+                console.log(`    📦 Extracting nested archive: "${path.basename(innerArchive)}"`);
+                const innerOut = `${innerArchive}_content`;
+                fs.mkdirSync(innerOut, { recursive: true });
+
+                try {
+                    extractArchive(innerArchive, innerOut);
+                } catch (innerErr) {
+                    if (ZIP_PASSWORD) {
+                        execSync(`7z x -y -p"${ZIP_PASSWORD}" -o"${innerOut}" "${innerArchive}"`, { stdio: 'pipe' });
+                    } else {
+                        throw new Error(`Failed to extract nested Homebrew archive "${path.basename(innerArchive)}": ${innerErr.message}`);
+                    }
+                }
+
+                try { fs.unlinkSync(innerArchive); } catch { }
+
+                // Hoist extracted content next to where the archive lived (structure preserved)
+                const innerEntries = fs.readdirSync(innerOut);
+                for (const entry of innerEntries) {
+                    let target = path.join(path.dirname(innerArchive), entry);
+                    if (fs.existsSync(target)) {
+                        target = path.join(path.dirname(innerArchive), `${path.basename(innerArchive).replace(/\.[^.]+$/, '')}_${entry}`);
+                    }
+                    fs.renameSync(path.join(innerOut, entry), target);
+                }
+                try { fs.rmdirSync(innerOut); } catch { }
+            }
+        }
+
+        // Flatten a single wrapper folder so repacking puts contents at archive root
+        let finalDir = hbExtractDir;
+        const topLevel = fs.readdirSync(finalDir);
+        if (topLevel.length === 1 && fs.statSync(path.join(finalDir, topLevel[0])).isDirectory()) {
+            finalDir = path.join(finalDir, topLevel[0]);
+        }
+
+        const hbTotalSize = getDirSize(finalDir);
+        console.log(`    ✅ Homebrew package extracted: all files & folders kept (${formatBytes(hbTotalSize)} total).`);
+        console.log(`    📂 Extracted to: ${finalDir}`);
+
+        // Remove original source archive file
+        try { fs.unlinkSync(filePath); } catch { }
+
+        return finalDir;
     }
 
     // If it's already a valid NSP, XCI or NUP, return it directly
@@ -1416,7 +1530,8 @@ async function run() {
                                     // Validate downloaded file header & magic bytes immediately
                                     console.log(`    🔍 Inspecting file header & magic bytes...`);
                                     const isSwitch2Game = currentPlatform === 'Nintendo Switch 2';
-                                    const validRomPath = processAndValidateRomFile(tempLocalFilePath, DEST_DIR, isSwitch2Game);
+                                    const isHomebrewGame = currentPlatform === 'Homebrew';
+                                    const validRomPath = processAndValidateRomFile(tempLocalFilePath, DEST_DIR, isSwitch2Game, isHomebrewGame);
                                     downloadedFilePath = validRomPath;
                                     break;
                                 } catch (dlErr) {
@@ -1443,7 +1558,8 @@ async function run() {
                                                 // Validate on retry as well
                                                 console.log(`    🔍 Inspecting file header & magic bytes...`);
                                                 const isSwitch2Game = currentPlatform === 'Nintendo Switch 2';
-                                                const validRomPath = processAndValidateRomFile(tempLocalFilePath, DEST_DIR, isSwitch2Game);
+                                                const isHomebrewGame = currentPlatform === 'Homebrew';
+                                                const validRomPath = processAndValidateRomFile(tempLocalFilePath, DEST_DIR, isSwitch2Game, isHomebrewGame);
                                                 downloadedFilePath = validRomPath;
                                                 break;
                                             }
@@ -1468,7 +1584,8 @@ async function run() {
                             let validRomPath = downloadedFilePath;
                             if (multiPartTempDir && fs.existsSync(multiPartTempDir)) {
                                 const isSwitch2Game = currentPlatform === 'Nintendo Switch 2';
-                                validRomPath = processAndValidateRomFile(downloadedFilePath, DEST_DIR, isSwitch2Game);
+                                const isHomebrewGame = currentPlatform === 'Homebrew';
+                                validRomPath = processAndValidateRomFile(downloadedFilePath, DEST_DIR, isSwitch2Game, isHomebrewGame);
                                 try { fs.rmSync(multiPartTempDir, { recursive: true, force: true }); } catch { }
                             }
 
