@@ -70,10 +70,13 @@ function whichSync(cmd) {
 }
 
 function runCmd(cmd, args, opts = {}) {
-    console.log(`    $ ${cmd} ${args.map((a) => (/\s/.test(a) ? `"${a}"` : a)).join(' ')}`);
-    const res = spawnSync(cmd, args, { stdio: 'inherit', ...opts });
+    // A tool inside the work folders is given as a path: make it absolute, because spawnSync
+    // resolves it against opts.cwd (the child's folder), not against where node was started.
+    const exe = /[\\/]/.test(cmd) ? path.resolve(cmd) : cmd;
+    console.log(`    $ ${exe} ${args.map((a) => (/\s/.test(a) ? `"${a}"` : a)).join(' ')}`);
+    const res = spawnSync(exe, args, { stdio: 'inherit', ...opts });
     if (res.error) throw res.error;
-    if (res.status !== 0) throw new Error(`${path.basename(cmd)} exited with code ${res.status}`);
+    if (res.status !== 0) throw new Error(`${path.basename(exe)} exited with code ${res.status}`);
     return res;
 }
 

@@ -51,7 +51,7 @@ function findToolInDir(dir, exeName) {
 function resolveExecutable(kitDir, name) {
     const exeName = process.platform === 'win32' ? `${name}.exe` : name;
     const bundled = findToolInDir(kitDir, exeName);
-    if (bundled) return bundled;
+    if (bundled) return path.resolve(bundled);
     if (whichSync(name)) return name;
     return null;
 }
