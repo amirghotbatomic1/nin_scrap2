@@ -124,8 +124,10 @@ async function run() {
     const params = parseArgs();
     const portId = params.port;
     const cfg = portConfig(portId);
-    const workDir = ensureDir(params.work || path.join('work', portId));
-    const outDir = ensureDir(params.out || path.join('out', portId));
+    // absolute: the tools run with their own cwd (installer/, nsp_stage/), so every path this
+    // script hands them has to be absolute
+    const workDir = ensureDir(path.resolve(params.work || path.join('work', portId)));
+    const outDir = ensureDir(path.resolve(params.out || path.join('out', portId)));
     const kitDir = params.kit || process.env.NXPK_KIT || '';
     const keysPath = params.keys || process.env.PROD_KEYS_PATH || '';
     const inputPath = params.input && path.resolve(String(params.input));
@@ -201,9 +203,11 @@ async function run() {
     const packageDir = path.join(workDir, 'package');
     fs.rmSync(packageDir, { recursive: true, force: true });
     extractArchive(packageZip, packageDir);
-    stripTopLevel(packageDir);
 
-    const portFolder = path.join(packageDir, cfg.folder);
+    // The zip carries the port's folder (<port>-nx/…): take the folder that holds game_root.nxpack,
+    // wherever the extraction put it (do not flatten it, the NSP RomFS expects those file names).
+    const nxpackHit = walkFiles(packageDir).find((f) => path.basename(f) === 'game_root.nxpack');
+    const portFolder = nxpackHit ? path.dirname(nxpackHit) : path.join(packageDir, cfg.folder);
     const romfsSources = [
         [path.join(portFolder, cfg.nroName), cfg.nroName],
         [path.join(portFolder, 'game_root.nxpack'), 'game_root.nxpack'],
