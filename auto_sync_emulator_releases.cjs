@@ -10,6 +10,8 @@
  *  - BananaNative (https://github.com/Raphix91/BananaNative/releases) -> Android (.apk)
  *  - Dusklight (https://github.com/TwilitRealm/dusklight/releases) -> Windows (.zip x64/arm64), Linux (.AppImage x64/arm64),
  *    macOS (.zip arm64/x64), Android (.apk), iOS (.ipa)
+ *  - Alek Ultimate NX (https://github.com/Alexgg1014/The-Legend-of-Zelda-Twilight-Princess-Alek-s-Ultimate-NX-Edition/releases)
+ *    -> Switch homebrew (SD card .zip package with dusklight.nro)
  * 
  * Features:
  *  1. Checks latest releases daily via GitHub / Forgejo APIs.
@@ -91,6 +93,15 @@ const EMULATOR_CONFIGS = [
         // Prefer x86_64 builds on Windows/Linux and Apple Silicon on macOS.
         archPreference: { windows: 'x64', linux: 'x64', macos: 'arm64', android: 'arm64', ios: 'arm64' },
         platforms: ['windows', 'linux', 'macos', 'android', 'ios']
+    },
+    {
+        name: 'Alek Ultimate NX',
+        slug: 'alek-ultimate-nx',
+        sourceType: 'github',
+        repo: 'Alexgg1014/The-Legend-of-Zelda-Twilight-Princess-Alek-s-Ultimate-NX-Edition',
+        // Switch homebrew release: one SD card package (.zip containing dusklight.nro)
+        archPreference: { switch: 'arm64' },
+        platforms: ['switch']
     }
 ];
 
@@ -257,6 +268,15 @@ function classifyAssets(assets, targetPlatforms, archPreference = {}) {
         if (targetPlatforms.includes('ios')) {
             if (fn.endsWith('.ipa')) {
                 matched.push({ platform: 'ios', arch: detectArch(fn), asset });
+                continue;
+            }
+        }
+
+        // 2.5 Switch homebrew / SD card package (e.g. Alek-Ultimate-NX-v1.2.0.zip)
+        if (targetPlatforms.includes('switch')) {
+            const isSwitch = !fn.includes('win') && !fn.includes('mac') && !fn.includes('linux') && !fn.includes('android');
+            if (fn.endsWith('.zip') && isSwitch) {
+                matched.push({ platform: 'switch', arch: 'arm64', asset });
                 continue;
             }
         }
