@@ -1,0 +1,358 @@
+#!/usr/bin/env node
+
+/**
+ * Shared helpers for the Shank 1 / Shank 2 Switch port pipeline
+ * (NX Porting Kit builds + AbreHamrahi upload + site API).
+ */
+
+const https = require('https');
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const { execSync, spawnSync } = require('child_process');
+
+const PORTS = require('./ports.json');
+
+function parseArgs(argv = process.argv.slice(2)) {
+    const params = {};
+    for (let i = 0; i < argv.length; i++) {
+        if (argv[i].startsWith('--')) {
+            const key = argv[i].substring(2);
+            const val = argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[++i] : true;
+            params[key] = val;
+        }
+    }
+    return params;
+}
+
+function portConfig(id) {
+    const cfg = PORTS[id];
+    if (!cfg) throw new Error(`Unknown port "${id}" (use shank1 or shank2)`);
+    return cfg;
+}
+
+function formatBytes(bytes) {
+    if (bytes === null || bytes === undefined || isNaN(bytes)) return 'N/A';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let i = 0;
+    let v = Number(bytes);
+    while (v >= 1024 && i < units.length - 1) {
+        v /= 1024;
+        i++;
+    }
+    return `${v.toFixed(v >= 100 || i === 0 ? 0 : 1)} ${units[i]}`;
+}
+
+function sanitizeFilename(name) {
+    return String(name || 'file').replace(/[<>:"/\\|?*\x00-\x1F]/g, '_').trim() || 'file';
+}
+
+function cleanFolderName(title) {
+    return (title || 'Game')
+        .replace(/[^a-zA-Z0-9_\- ]/g, '')
+        .trim()
+        .replace(/\s+/g, '_');
+}
+
+function ensureDir(dir) {
+    if (dir && !fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    return dir;
+}
+
+function whichSync(cmd) {
+    const probe = process.platform === 'win32' ? `where ${cmd}` : `which ${cmd}`;
+    try {
+        execSync(probe, { stdio: 'ignore' });
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+function runCmd(cmd, args, opts = {}) {
+    console.log(`    $ ${cmd} ${args.map((a) => (/\s/.test(a) ? `"${a}"` : a)).join(' ')}`);
+    const res = spawnSync(cmd, args, { stdio: 'inherit', ...opts });
+    if (res.error) throw res.error;
+    if (res.status !== 0) throw new Error(`${path.basename(cmd)} exited with code ${res.status}`);
+    return res;
+}
+
+// ---------------------------------------------------------------- HTTP
+
+function requestRaw(urlStr, { method = 'GET', headers = {}, timeoutMs = 60000, redirects = 8, body = null } = {}) {
+    return new Promise((resolve, reject) => {
+        let target;
+        try {
+            target = new URL(urlStr);
+        } catch (e) {
+            return reject(new Error(`Invalid URL: ${urlStr}`));
+        }
+        const lib = target.protocol === 'https:' ? https : http;
+        const req = lib.request(
+            {
+                hostname: target.hostname,
+                port: target.port || (target.protocol === 'https:' ? 443 : 80),
+                path: target.pathname + target.search,
+                method,
+                headers: {
+                    'User-Agent':
+                        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+                    Accept: '*/*',
+                    ...headers,
+                },
+                timeout: timeoutMs,
+            },
+            (res) => {
+                const status = res.statusCode || 0;
+                if ([301, 302, 303, 307, 308].includes(status) && res.headers.location && redirects > 0) {
+                    res.resume();
+                    const next = new URL(res.headers.location, target).toString();
+                    return resolve(requestRaw(next, { method, headers, timeoutMs, redirects: redirects - 1, body }));
+                }
+                resolve({ status, headers: res.headers, stream: res, url: target.toString() });
+            }
+        );
+        req.on('timeout', () => req.destroy(new Error(`Request timed out: ${target.hostname}`)));
+        req.on('error', reject);
+        if (body) req.write(body);
+        req.end();
+    });
+}
+
+async function httpGetBuffer(urlStr, opts = {}) {
+    const res = await requestRaw(urlStr, opts);
+    const chunks = [];
+    for await (const chunk of res.stream) chunks.push(chunk);
+    return { status: res.status, headers: res.headers, body: Buffer.concat(chunks), url: res.url };
+}
+
+async function httpGetText(urlStr, opts = {}) {
+    const r = await httpGetBuffer(urlStr, opts);
+    return { ...r, text: r.body.toString('utf-8') };
+}
+
+async function httpGetJson(urlStr, opts = {}) {
+    const r = await httpGetText(urlStr, opts);
+    try {
+        return { ...r, json: JSON.parse(r.text) };
+    } catch {
+        throw new Error(`Invalid JSON from ${urlStr} (HTTP ${r.status})`);
+    }
+}
+
+async function downloadToFile(urlStr, destPath, { onProgress = null } = {}) {
+    ensureDir(path.dirname(destPath));
+    const res = await requestRaw(urlStr, { timeoutMs: 120000 });
+    if (res.status < 200 || res.status >= 300) {
+        res.stream.resume();
+        throw new Error(`Download failed with HTTP ${res.status}: ${urlStr}`);
+    }
+    const total = parseInt(res.headers['content-length'] || '0', 10);
+    let downloaded = 0;
+    let lastTick = Date.now();
+    await new Promise((resolve, reject) => {
+        const out = fs.createWriteStream(destPath);
+        res.stream.on('data', (chunk) => {
+            downloaded += chunk.length;
+            if (onProgress && Date.now() - lastTick > 1500) {
+                lastTick = Date.now();
+                onProgress({ downloaded, total, percent: total ? Math.floor((downloaded / total) * 100) : 0 });
+            }
+        });
+        res.stream.on('error', reject);
+        out.on('error', reject);
+        out.on('finish', resolve);
+        res.stream.pipe(out);
+    });
+    return { path: destPath, size: fs.statSync(destPath).size, url: res.url };
+}
+
+// ---------------------------------------------------------------- archives
+
+function isArchiveName(name) {
+    return /\.(zip|rar|7z|tar|tgz|gz)$/i.test(String(name || ''));
+}
+
+function stripTopLevel(dir) {
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    if (entries.length === 1 && entries[0].isDirectory()) {
+        const inner = path.join(dir, entries[0].name);
+        const tmp = `${dir}.__flat`;
+        fs.renameSync(inner, tmp);
+        fs.rmSync(dir, { recursive: true, force: true });
+        fs.renameSync(tmp, dir);
+    }
+    return dir;
+}
+
+function extractArchive(archivePath, destDir) {
+    ensureDir(destDir);
+    const attempts = [];
+    if (whichSync('7z')) attempts.push(['7z', ['x', '-y', `-o${destDir}`, archivePath]]);
+    if (whichSync('7za')) attempts.push(['7za', ['x', '-y', `-o${destDir}`, archivePath]]);
+    if (whichSync('unrar')) attempts.push(['unrar', ['x', '-o+', '-y', archivePath, destDir + path.sep]]);
+    if (whichSync('unzip')) attempts.push(['unzip', ['-o', '-q', archivePath, '-d', destDir]]);
+    if (whichSync('tar')) attempts.push(['tar', ['-xf', archivePath, '-C', destDir]]);
+    if (whichSync('bsdtar')) attempts.push(['bsdtar', ['-xf', archivePath, '-C', destDir]]);
+    if (process.platform === 'win32') {
+        attempts.push([
+            'powershell',
+            ['-NoProfile', '-Command', `Expand-Archive -LiteralPath "${archivePath}" -DestinationPath "${destDir}" -Force`],
+        ]);
+    }
+    if (!attempts.length) throw new Error('No archive extractor found (7z, unrar, unzip or tar)');
+
+    let lastErr = null;
+    for (const [cmd, args] of attempts) {
+        try {
+            execSync([cmd, ...args].map((a) => (/[\s"()]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a)).join(' '), {
+                stdio: 'ignore',
+                shell: true,
+            });
+            if (fs.readdirSync(destDir).length > 0) return destDir;
+        } catch (e) {
+            lastErr = e;
+        }
+    }
+    throw new Error(`Could not extract ${path.basename(archivePath)}: ${lastErr ? lastErr.message : 'empty output'}`);
+}
+
+function walkFiles(dir, out = []) {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) walkFiles(full, out);
+        else out.push(full);
+    }
+    return out;
+}
+
+function isStfsPackage(filePath) {
+    try {
+        const size = fs.statSync(filePath).size;
+        if (size < 1024 * 1024) return false;
+        const fd = fs.openSync(filePath, 'r');
+        try {
+            const head = Buffer.alloc(4);
+            fs.readSync(fd, head, 0, 4, 0);
+            const magic = head.toString('latin1');
+            return magic === 'CON ' || magic === 'LIVE' || magic === 'PIRS';
+        } finally {
+            fs.closeSync(fd);
+        }
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * Locate what the NX Porting Kit installer page calls "your game":
+ * a folder holding default.xex, or the Xbox Live Arcade content package file.
+ */
+function findGameInput(searchRoot, titleIds = []) {
+    if (!fs.existsSync(searchRoot)) return null;
+    const stat = fs.statSync(searchRoot);
+    if (stat.isFile()) return searchRoot;
+
+    // 1. extracted game folder (default.xex)
+    const xexHit = walkFiles(searchRoot).find((f) => path.basename(f).toLowerCase() === 'default.xex');
+    if (xexHit) return path.dirname(xexHit);
+
+    // 2. content package named after the title ID (58410A62 / 5841120C)
+    const all = walkFiles(searchRoot);
+    for (const id of titleIds) {
+        const named = all.find((f) => new RegExp(`^${id}(\\.[a-z0-9]+)?$`, 'i').test(path.basename(f)));
+        if (named && isStfsPackage(named)) return named;
+    }
+
+    // 3. any STFS package (largest one first)
+    const stfs = all.filter(isStfsPackage).sort((a, b) => fs.statSync(b).size - fs.statSync(a).size);
+    if (stfs.length) return stfs[0];
+
+    return null;
+}
+
+// ---------------------------------------------------------------- site API
+
+function apiRequest(baseUrl, token, endpoint, method = 'GET', data = null) {
+    return new Promise((resolve, reject) => {
+        const urlStr = `${baseUrl}${endpoint}`;
+        const parsed = new URL(urlStr);
+        const lib = parsed.protocol === 'https:' ? https : http;
+        const payload = data === null || data === undefined ? null : Buffer.from(JSON.stringify(data), 'utf-8');
+        const headers = {
+            'User-Agent': 'Shank-Ports-Worker/1.0',
+            Accept: 'application/json',
+            'X-SYNC-TOKEN': token,
+            Authorization: `Bearer ${token}`,
+        };
+        if (payload) {
+            headers['Content-Type'] = 'application/json';
+            headers['Content-Length'] = payload.length;
+        }
+        const req = lib.request(
+            {
+                hostname: parsed.hostname,
+                port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
+                path: parsed.pathname + parsed.search,
+                method,
+                headers,
+            },
+            (res) => {
+                let body = '';
+                res.on('data', (c) => (body += c));
+                res.on('end', () => {
+                    let parsedBody = body;
+                    try {
+                        parsedBody = JSON.parse(body);
+                    } catch {
+                        /* keep text */
+                    }
+                    if (res.statusCode >= 200 && res.statusCode < 300) resolve(parsedBody);
+                    else
+                        reject(
+                            new Error(
+                                `API HTTP ${res.statusCode}: ${
+                                    typeof parsedBody === 'object' ? JSON.stringify(parsedBody) : body
+                                }`
+                            )
+                        );
+                });
+            }
+        );
+        req.on('error', reject);
+        if (payload) req.write(payload);
+        req.end();
+    });
+}
+
+function writeResult(file, data) {
+    if (file) {
+        ensureDir(path.dirname(file));
+        fs.writeFileSync(file, JSON.stringify(data, null, 2));
+    }
+    console.log(`::RESULT::${JSON.stringify(data)}`);
+}
+
+module.exports = {
+    PORTS,
+    parseArgs,
+    portConfig,
+    formatBytes,
+    sanitizeFilename,
+    cleanFolderName,
+    ensureDir,
+    whichSync,
+    runCmd,
+    requestRaw,
+    httpGetBuffer,
+    httpGetText,
+    httpGetJson,
+    downloadToFile,
+    isArchiveName,
+    extractArchive,
+    stripTopLevel,
+    walkFiles,
+    findGameInput,
+    apiRequest,
+    writeResult,
+};

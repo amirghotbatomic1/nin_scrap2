@@ -1,0 +1,93 @@
+#!/usr/bin/env node
+
+/**
+ * prod.keys for hacBrewPack (the NSP signer).
+ *
+ * Downloads the keys archive from a URL (by default the Site's own Switch firmware & keys page:
+ * https://ninten2.ir/emulators/switch-firmware-keys/download/22 -> prod_keys_22.5.zip), extracts it
+ * and writes the prod.keys file out. Key material is never printed.
+ *
+ * Usage:
+ *   node fetch_keys.cjs --out prod.keys
+ *   node fetch_keys.cjs --url "<link>" --out prod.keys
+ */
+
+const fs = require('fs');
+const path = require('path');
+
+const {
+    parseArgs,
+    ensureDir,
+    downloadToFile,
+    isArchiveName,
+    extractArchive,
+    walkFiles,
+    writeResult,
+} = require('./shank_ports_common.cjs');
+
+const DEFAULT_KEYS_URL = 'https://ninten2.ir/emulators/switch-firmware-keys/download/22';
+
+function looksLikeProdKeys(text) {
+    return /^\s*header_key\s*=/im.test(text) && /^\s*master_key_\w+\s*=/im.test(text);
+}
+
+function keyCount(text) {
+    return (text.match(/^\s*[a-z0-9_]+\s*=/gim) || []).length;
+}
+
+async function run() {
+    const params = parseArgs();
+    const url = typeof params.url === 'string' && params.url ? params.url : DEFAULT_KEYS_URL;
+    const outPath = path.resolve(params.out || 'prod.keys');
+    const workDir = ensureDir(params.work || path.join(path.dirname(outPath), '.keys-work'));
+
+    console.log(`🔑 Fetching prod.keys: ${url}`);
+    const downloaded = path.join(workDir, 'keys-download');
+    const dl = await downloadToFile(url, downloaded);
+    console.log(`    📦 Got ${dl.size} bytes`);
+
+    let searchRoot = dl.path;
+    if (isArchiveName(dl.url || downloaded) || /^(PK|Rar!|7z)/i.test(fs.readFileSync(downloaded).subarray(0, 4).toString('latin1'))) {
+        const extractDir = path.join(workDir, 'keys-extracted');
+        fs.rmSync(extractDir, { recursive: true, force: true });
+        console.log('    🗜️  Extracting...');
+        extractArchive(downloaded, extractDir);
+        searchRoot = extractDir;
+    }
+
+    const files = fs.existsSync(searchRoot) && fs.statSync(searchRoot).isFile() ? [searchRoot] : walkFiles(searchRoot);
+    const candidates = files.filter((f) => {
+        if (fs.statSync(f).size > 4 * 1024 * 1024) return false;
+        if (!/\.(keys|txt|ini)$/i.test(f)) return false;
+        try {
+            return looksLikeProdKeys(fs.readFileSync(f, 'utf8'));
+        } catch {
+            return false;
+        }
+    });
+
+    if (!candidates.length) {
+        throw new Error('The download did not contain a prod.keys file (no header_key / master_key_ found).');
+    }
+    candidates.sort((a, b) => (/^prod\.keys$/i.test(path.basename(b)) ? 1 : 0) - (/^prod\.keys$/i.test(path.basename(a)) ? 1 : 0));
+
+    const chosen = candidates[0];
+    const text = fs.readFileSync(chosen, 'utf8');
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    fs.writeFileSync(outPath, text);
+    console.log(`    ✅ prod.keys ready: ${path.basename(outPath)} (${keyCount(text)} keys)`);
+
+    // clean up the temporary download/extract folder
+    try {
+        fs.rmSync(workDir, { recursive: true, force: true });
+    } catch {
+        /* ignore */
+    }
+
+    writeResult(null, { ok: true, keys: keyCount(text), source: url });
+}
+
+run().catch((err) => {
+    console.error(`\n❌ ${err.message}`);
+    process.exit(1);
+});

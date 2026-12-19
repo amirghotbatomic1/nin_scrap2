@@ -1,0 +1,42 @@
+{
+  "shank1": {
+    "title": "Shank",
+    "folder": "shank1-nx",
+    "nroName": "shank1.nro",
+    "titleId": "0177110EA0DF0000",
+    "publisher": "github.com/zhtipu",
+    "version": "1.0.2",
+    "installerRepo": "zhtipu/shank1-nx-installer",
+    "portRepo": "zhtipu/shank1-nx",
+    "nroTag": "v1.0.2",
+    "iconUrl": "https://raw.githubusercontent.com/zhtipu/nx-porting-kit/main/ports/shank1/icon.jpg",
+    "gameTitleIds": [
+      "58410A62"
+    ],
+    "ignSlug": "shank",
+    "steamQuery": "Shank",
+    "downloadUrl": "https://archive.org/download/shank-xbla-xblaplus/Shank_XBLA_XBOX360-XBLAplus.rar",
+    "downloadMirror": "https://archive.org/download/shank-world-xbla/Shank%20(World)%20(XBLA).zip",
+    "downloadSource": "https://archive.org/details/shank-xbla-xblaplus"
+  },
+  "shank2": {
+    "title": "Shank 2",
+    "folder": "shank2-nx",
+    "nroName": "shank2.nro",
+    "titleId": "0177110EA0DC0000",
+    "publisher": "github.com/zhtipu",
+    "version": "1.0.1",
+    "installerRepo": "zhtipu/shank2-nx-installer",
+    "portRepo": "zhtipu/shank2-nx",
+    "nroTag": "v1.0.1",
+    "iconUrl": "https://raw.githubusercontent.com/zhtipu/nx-porting-kit/main/ports/shank2/icon.png",
+    "gameTitleIds": [
+      "5841120C"
+    ],
+    "ignSlug": "shank-2",
+    "steamQuery": "Shank 2",
+    "downloadUrl": "https://archive.org/download/shank-2-xbla-xblaplus/Shank_2_XBLA_XBOX360-XBLAplus.tar",
+    "downloadMirror": "https://archive.org/download/shank-world-xbla/Shank%202%20(World)%20(XBLA).zip",
+    "downloadSource": "https://archive.org/details/shank-2-xbla-xblaplus"
+  }
+}

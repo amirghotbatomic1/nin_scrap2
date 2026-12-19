@@ -1,0 +1,273 @@
+name: 🎮 Shank 1 & 2 Switch Ports (build NSP + AbreHamrahi + site)
+
+# Builds the native Switch ports of Shank and Shank 2 from YOUR game files and
+# publishes them like the sync_games worker does:
+#   1. inputs: all optional — the links are prefilled with the archive.org copies of the
+#      Xbox 360 XBLA packages (ports.json), so pressing "Run workflow" is enough
+#   2. prepare (ubuntu): downloads the links and finds the game package / extracted folder
+#   3. build (windows): runs the NX Porting Kit pipeline (installer page code + hacBrewPack),
+#      takes prod.keys from the site page if the Secret is not set, and produces one NSP per game
+#   4. publish (ubuntu): IGN/Steam metadata + screenshots + trailer, password-protected
+#      archive parts on AbreHamrahi Cloud, and the game page on the site
+#
+# prod.keys: the PROD_KEYS secret is optional — without it the workflow downloads the keys zip from
+# the site page (https://ninten2.ir/emulators/switch-firmware-keys/download/22, prod_keys_22.5.zip).
+# Secrets: SITE_URL, SYNC_API_TOKEN, ABREHAMRAHI_REFRESH_TOKEN, ZIP_PASSWORD (+ optional PROD_KEYS / PROD_KEYS_B64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      shank1_url:
+        description: 'Shank 1 — game files link (prefilled with the archive.org XBLA package; clear it to skip Shank 1)'
+        required: false
+        default: 'https://archive.org/download/shank-xbla-xblaplus/Shank_XBLA_XBOX360-XBLAplus.rar'
+        type: string
+      shank2_url:
+        description: 'Shank 2 — game files link (prefilled with the archive.org XBLA package; clear it to skip Shank 2)'
+        required: false
+        default: 'https://archive.org/download/shank-2-xbla-xblaplus/Shank_2_XBLA_XBOX360-XBLAplus.tar'
+        type: string
+      shank1_site_url:
+        description: 'Shank 1 — existing page on the site to replace its download links (optional)'
+        required: false
+        type: string
+      shank2_site_url:
+        description: 'Shank 2 — existing page on the site to replace its download links (optional)'
+        required: false
+        type: string
+      prod_keys_url:
+        description: 'prod.keys link (prefilled with the site page; not used when the PROD_KEYS secret is set)'
+        required: false
+        default: 'https://ninten2.ir/emulators/switch-firmware-keys/download/22'
+        type: string
+      platform:
+        description: '🎮 پلتفرم عنوان'
+        required: false
+        default: 'Nintendo Switch'
+        type: choice
+        options:
+          - 'Nintendo Switch'
+          - 'Homebrew'
+          - 'Nintendo Switch 2'
+      force_reupload:
+        description: 'Force uploading the archive parts again (skip reusing files already on the cloud)'
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  # ---------------------------------------------------------------- 1. download the game files
+  prepare:
+    name: 📥 Download game files
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install download tools (aria2, 7z, unrar, zip)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y aria2 rar unrar p7zip-full zip unzip
+          pip install gdown || pip3 install gdown || true
+
+      - name: Download Shank 1 game files
+        env:
+          URL: ${{ github.event.inputs.shank1_url }}
+        run: node scripts/youtube-downloader/shank-ports/download_game.cjs --port shank1 --url "$URL" --out build/inputs/shank1
+
+      - name: Download Shank 2 game files
+        env:
+          URL: ${{ github.event.inputs.shank2_url }}
+        run: node scripts/youtube-downloader/shank-ports/download_game.cjs --port shank2 --url "$URL" --out build/inputs/shank2
+
+      - name: 📦 Upload prepared inputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shank1-input
+          path: build/inputs/shank1
+          if-no-files-found: warn
+
+      - name: 📦 Upload prepared inputs (Shank 2)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shank2-input
+          path: build/inputs/shank2
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------- 2. build the NSPs (Windows)
+  build:
+    name: 🔧 Build NSP (NX Porting Kit)
+    needs: prepare
+    runs-on: windows-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Pillow (icon for control.nacp)
+        run: python -m pip install --upgrade pillow
+
+      - name: Prepare output folders
+        shell: pwsh
+        run: New-Item -ItemType Directory -Force out/shank1, out/shank2 | Out-Null
+
+      - name: Cache NX Porting Kit
+        id: kit-cache
+        uses: actions/cache@v4
+        with:
+          path: kit
+          key: nxportingkit-v1.2.1-windows
+
+      - name: Download NX Porting Kit (node.exe + hacbrewpack.exe)
+        if: steps.kit-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force kit | Out-Null
+          curl.exe -fL --retry 3 -o kit/NXPortingKit.zip https://github.com/zhtipu/nx-porting-kit/releases/download/v1.2.1/NXPortingKit.zip
+          Expand-Archive -LiteralPath kit/NXPortingKit.zip -DestinationPath kit -Force
+          Remove-Item kit/NXPortingKit.zip -Force
+
+      - name: Download prepared inputs (Shank 1)
+        uses: actions/download-artifact@v4
+        with:
+          name: shank1-input
+          path: inputs/shank1
+
+      - name: Download prepared inputs (Shank 2)
+        uses: actions/download-artifact@v4
+        with:
+          name: shank2-input
+          path: inputs/shank2
+
+      - name: Prepare prod.keys (PROD_KEYS secret, else the site link)
+        shell: pwsh
+        env:
+          PROD_KEYS_B64: ${{ secrets.PROD_KEYS_B64 }}
+          PROD_KEYS: ${{ secrets.PROD_KEYS }}
+          PROD_KEYS_URL: ${{ github.event.inputs.prod_keys_url }}
+        run: |
+          if ($env:PROD_KEYS_B64) {
+            [IO.File]::WriteAllBytes("$PWD/prod.keys", [Convert]::FromBase64String($env:PROD_KEYS_B64))
+            Write-Host "prod.keys written from secret PROD_KEYS_B64"
+          } elseif ($env:PROD_KEYS) {
+            [IO.File]::WriteAllText("$PWD/prod.keys", $env:PROD_KEYS)
+            Write-Host "prod.keys written from secret PROD_KEYS"
+          } else {
+            $url = $env:PROD_KEYS_URL
+            if (-not $url) { $url = "https://ninten2.ir/emulators/switch-firmware-keys/download/22" }
+            node scripts/youtube-downloader/shank-ports/fetch_keys.cjs --url $url --out prod.keys
+          }
+          if (-not (Test-Path prod.keys)) { throw "prod.keys is missing" }
+
+      - name: Build Shank 1 NSP
+        shell: pwsh
+        run: |
+          $json = "inputs/shank1/input.json"
+          if (-not (Test-Path $json)) { Write-Host "no input for Shank 1, skipping"; exit 0 }
+          $j = Get-Content $json -Raw | ConvertFrom-Json
+          if ($j.skip) { Write-Host "Shank 1 has no download link, skipping"; exit 0 }
+          node scripts/youtube-downloader/shank-ports/build_nsp.cjs --port shank1 --input "inputs/shank1/$($j.input)" --keys prod.keys --kit kit --work work/shank1 --out out/shank1
+
+      - name: Build Shank 2 NSP
+        shell: pwsh
+        run: |
+          $json = "inputs/shank2/input.json"
+          if (-not (Test-Path $json)) { Write-Host "no input for Shank 2, skipping"; exit 0 }
+          $j = Get-Content $json -Raw | ConvertFrom-Json
+          if ($j.skip) { Write-Host "Shank 2 has no download link, skipping"; exit 0 }
+          node scripts/youtube-downloader/shank-ports/build_nsp.cjs --port shank2 --input "inputs/shank2/$($j.input)" --keys prod.keys --kit kit --work work/shank2 --out out/shank2
+
+      - name: 📦 Upload Shank 1 NSP
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shank1-nsp
+          path: out/shank1
+          if-no-files-found: warn
+
+      - name: 📦 Upload Shank 2 NSP
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shank2-nsp
+          path: out/shank2
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------- 3. publish like sync_games
+  publish:
+    name: ☁️ AbreHamrahi + site (IGN data)
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      SITE_URL: ${{ vars.SITE_URL || secrets.SITE_URL }}
+      SYNC_API_TOKEN: ${{ secrets.SYNC_API_TOKEN || vars.SYNC_API_TOKEN }}
+      ABREHAMRAHI_REFRESH_TOKEN: ${{ secrets.ABREHAMRAHI_REFRESH_TOKEN }}
+      ZIP_PASSWORD: ${{ vars.ZIP_PASSWORD || secrets.ZIP_PASSWORD }}
+      FORCE_REUPLOAD: ${{ github.event.inputs.force_reupload }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install archive tools (rar, 7z, zip)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rar unrar p7zip-full zip unzip
+
+      - name: Download built NSPs
+        uses: actions/download-artifact@v4
+        with:
+          name: shank1-nsp
+          path: downloaded/shank1
+
+      - name: Download built NSPs (Shank 2)
+        uses: actions/download-artifact@v4
+        with:
+          name: shank2-nsp
+          path: downloaded/shank2
+
+      - name: Publish Shank 1 (IGN data + cloud + site page)
+        env:
+          TARGET_SITE_URL: ${{ github.event.inputs.shank1_site_url }}
+          PLATFORM: ${{ github.event.inputs.platform }}
+        run: |
+          if [ ! -f downloaded/shank1/built.json ]; then echo "Shank 1 was not built, skipping"; exit 0; fi
+          NSP=$(node -p "require('./downloaded/shank1/built.json').nsp")
+          node scripts/youtube-downloader/shank-ports/publish_port.cjs \
+            --port shank1 --nsp "downloaded/shank1/$NSP" --out publish/shank1 \
+            --platform "${PLATFORM:-Nintendo Switch}" ${TARGET_SITE_URL:+--target-site-url "$TARGET_SITE_URL"}
+
+      - name: Publish Shank 2 (IGN data + cloud + site page)
+        env:
+          TARGET_SITE_URL: ${{ github.event.inputs.shank2_site_url }}
+          PLATFORM: ${{ github.event.inputs.platform }}
+        run: |
+          if [ ! -f downloaded/shank2/built.json ]; then echo "Shank 2 was not built, skipping"; exit 0; fi
+          NSP=$(node -p "require('./downloaded/shank2/built.json').nsp")
+          node scripts/youtube-downloader/shank-ports/publish_port.cjs \
+            --port shank2 --nsp "downloaded/shank2/$NSP" --out publish/shank2 \
+            --platform "${PLATFORM:-Nintendo Switch}" ${TARGET_SITE_URL:+--target-site-url "$TARGET_SITE_URL"}
+
+      - name: 📋 Summary
+        if: always()
+        run: |
+          echo "### 🎮 Shank 1 & 2 Switch Ports" >> $GITHUB_STEP_SUMMARY
+          echo "- **زمان اجرا:** $(date -u)" >> $GITHUB_STEP_SUMMARY
+          echo "- **پلتفرم:** ${{ github.event.inputs.platform }}" >> $GITHUB_STEP_SUMMARY
+          ls -la publish/* 2>/dev/null >> $GITHUB_STEP_SUMMARY || true
