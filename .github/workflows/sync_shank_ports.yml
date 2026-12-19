@@ -200,25 +200,53 @@ jobs:
             if (-not $url) { $url = "https://ninten2.ir/emulators/switch-firmware-keys/download/22" }
             node "$env:SHANK_DIR/fetch_keys.cjs" --url $url --out prod.keys
           }
-          if (-not (Test-Path prod.keys)) { throw "prod.keys is missing" }
+          if (-not (Test-Path prod.keys)) {
+            Write-Host "::error::prod.keys is missing (secret empty and the site link did not give a keys file)"
+            exit 1
+          }
+
+      - name: 🔎 Preflight (tools + inputs)
+        shell: pwsh
+        run: |
+          Write-Host "SHANK_DIR=$env:SHANK_DIR"
+          Get-ChildItem inputs -Recurse -Depth 1 -ErrorAction SilentlyContinue | Select-Object FullName, Length | Format-Table | Out-String | Write-Host
+          $tools = Get-ChildItem kit -Recurse -Include hacbrewpack.exe, node.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
+          Write-Host "tools found: $($tools -join ', ')"
+          if (-not ($tools | Where-Object { $_ -like '*hacbrewpack.exe' })) { Write-Host "::error::hacbrewpack.exe missing in the kit" }
+          if (-not ($tools | Where-Object { $_ -like '*node.exe' })) { Write-Host "::error::node.exe missing in the kit" }
+          Write-Host "node: $(node --version)"
 
       - name: Build Shank 1 NSP
         shell: pwsh
         run: |
+          $log = "build-shank1.log"
           $json = "inputs/shank1/input.json"
           if (-not (Test-Path $json)) { Write-Host "no input for Shank 1, skipping"; exit 0 }
           $j = Get-Content $json -Raw | ConvertFrom-Json
           if ($j.skip) { Write-Host "Shank 1 has no download link, skipping"; exit 0 }
-          node "$env:SHANK_DIR/build_nsp.cjs" --port shank1 --input "inputs/shank1/$($j.input)" --keys prod.keys --kit kit --work work/shank1 --out out/shank1
+          Write-Host "Shank 1 input: inputs/shank1/$($j.input)"
+          & node "$env:SHANK_DIR/build_nsp.cjs" --port shank1 --input "inputs/shank1/$($j.input)" --keys prod.keys --kit kit --work work/shank1 --out out/shank1 2>&1 |
+            Tee-Object -FilePath $log | ForEach-Object { Write-Host $_ }
+          if ($LASTEXITCODE -ne 0) {
+            Get-Content $log -Tail 15 | Where-Object { $_ -match '\S' } | ForEach-Object { Write-Host "::error::$_" }
+            exit 1
+          }
 
       - name: Build Shank 2 NSP
         shell: pwsh
         run: |
+          $log = "build-shank2.log"
           $json = "inputs/shank2/input.json"
           if (-not (Test-Path $json)) { Write-Host "no input for Shank 2, skipping"; exit 0 }
           $j = Get-Content $json -Raw | ConvertFrom-Json
           if ($j.skip) { Write-Host "Shank 2 has no download link, skipping"; exit 0 }
-          node "$env:SHANK_DIR/build_nsp.cjs" --port shank2 --input "inputs/shank2/$($j.input)" --keys prod.keys --kit kit --work work/shank2 --out out/shank2
+          Write-Host "Shank 2 input: inputs/shank2/$($j.input)"
+          & node "$env:SHANK_DIR/build_nsp.cjs" --port shank2 --input "inputs/shank2/$($j.input)" --keys prod.keys --kit kit --work work/shank2 --out out/shank2 2>&1 |
+            Tee-Object -FilePath $log | ForEach-Object { Write-Host $_ }
+          if ($LASTEXITCODE -ne 0) {
+            Get-Content $log -Tail 15 | Where-Object { $_ -match '\S' } | ForEach-Object { Write-Host "::error::$_" }
+            exit 1
+          }
 
       - name: 📦 Upload Shank 1 NSP
         if: always()
