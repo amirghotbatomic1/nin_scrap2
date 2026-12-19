@@ -289,6 +289,29 @@ async function downloadFast(urlStr, destPath, { onProgress = null, connections =
 
 // ---------------------------------------------------------------- archives
 
+/**
+ * The archive type from its first bytes: a link may end without an extension (".bin"), and the
+ * archive.org Shank 2 file is a plain .tar.
+ */
+function archiveKindByContent(filePath) {
+    try {
+        const fd = fs.openSync(filePath, 'r');
+        const head = Buffer.alloc(512);
+        const read = fs.readSync(fd, head, 0, 512, 0);
+        fs.closeSync(fd);
+        if (read < 4) return null;
+        const magic4 = head.subarray(0, 4).toString('latin1');
+        if (magic4.startsWith('PK')) return 'zip';
+        if (magic4 === 'Rar!') return 'rar';
+        if (magic4.startsWith('7z')) return '7z';
+        if (head[0] === 0x1f && head[1] === 0x8b) return 'gz';
+        if (read >= 262 && head.subarray(257, 262).toString('latin1') === 'ustar') return 'tar';
+        return null;
+    } catch {
+        return null;
+    }
+}
+
 function isArchiveName(name) {
     return /\.(zip|rar|7z|tar|tgz|gz)$/i.test(String(name || ''));
 }
@@ -589,6 +612,7 @@ module.exports = {
     downloadToFile,
     downloadFast,
     isArchiveName,
+    archiveKindByContent,
     extractArchive,
     extractNested,
     stripTopLevel,

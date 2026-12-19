@@ -26,6 +26,7 @@ const {
     httpGetText,
     downloadFast,
     isArchiveName,
+    archiveKindByContent,
     extractArchive,
     extractNested,
     stripTopLevel,
@@ -117,7 +118,7 @@ async function resolveDownload(url, dir, portCfg) {
     } catch {
         /* ignore */
     }
-    if (!nameHint || !/\.(zip|rar|7z|bin|xex|nsp|dat|pak)$/i.test(nameHint)) {
+    if (!nameHint || !/\.(zip|rar|7z|tar|tgz|gz|bin|xex|nsp|dat|pak)$/i.test(nameHint)) {
         nameHint = `${sanitizeFilename(portCfg.title)}-game-files.bin`;
     }
     const target = path.join(dir, sanitizeFilename(nameHint));
@@ -203,7 +204,9 @@ async function run() {
     }
 
     let searchRoot = downloaded;
-    if (stat.isFile() && isArchiveName(downloaded)) {
+    const kind = stat.isFile() ? isArchiveName(downloaded) ? 'name' : archiveKindByContent(downloaded) : null;
+    if (stat.isFile() && kind) {
+        console.log(`    🗜️  Archive detected (${kind === 'name' ? path.extname(downloaded) : kind})`);
         const extractDir = path.join(outDir, 'extracted');
         console.log(`    🗜️  Extracting archive...`);
         fs.rmSync(extractDir, { recursive: true, force: true });

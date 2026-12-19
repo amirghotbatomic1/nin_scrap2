@@ -28,6 +28,7 @@ const {
     whichSync,
     httpGetText,
     httpGetJson,
+    downloadToFile,
     apiRequest,
     writeResult,
 } = require('./shank_ports_common.cjs');
@@ -377,6 +378,73 @@ function createProtectedParts(sourceFilePath, destDir, baseName, password, split
     return parts;
 }
 
+// ------------------------------------------------------------------ trailer + screenshots
+
+/**
+ * The trailer and the screenshots are downloaded and kept on AbreHamrahi in their own folder for
+ * this game (Videos/<Title>, Screenshots/<Title>); the page then shows our own copies instead of
+ * IGN/Steam links. Anything that fails keeps its original link.
+ */
+async function storeMedia(accessToken, refreshToken, outDir, cfg, scrapedData, { dryRun = false } = {}) {
+    const mediaDir = ensureDir(path.join(outDir, 'media'));
+    const slug = sanitizeFilename(cfg.title).replace(/\s+/g, '_');
+    const titleFolder = cleanFolderName(cfg.title);
+
+    if (scrapedData.trailer_url) {
+        try {
+            const trailerFile = path.join(mediaDir, `${slug}-trailer.mp4`);
+            console.log(`    🎬 Downloading the trailer: ${scrapedData.trailer_url}`);
+            const res = await downloadToFile(scrapedData.trailer_url, trailerFile);
+            console.log(`       ↳ ${(res.size / 1e6).toFixed(1)} MB`);
+            if (dryRun) {
+                scrapedData.local_trailer_url = null;
+            } else if (res.size > 250 * 1024 * 1024) {
+                console.warn('       ⚠️ trailer is over 250 MB, keeping the original link');
+            } else {
+                const folderPath = `Videos/${titleFolder}`;
+                const folderId = await resolveFolderPath(accessToken, folderPath, refreshToken);
+                const up = await uploadFileToHamrahi(accessToken, trailerFile, folderId, path.basename(trailerFile), refreshToken);
+                if (up?.public_url) {
+                    scrapedData.local_trailer_url = up.public_url;
+                    console.log(`       ✅ trailer stored in AbreHamrahi/${folderPath}`);
+                }
+            }
+            fs.rmSync(trailerFile, { force: true });
+        } catch (e) {
+            console.warn(`    ⚠️ trailer could not be stored (${e.message}), keeping the original link`);
+        }
+    }
+
+    const original = Array.isArray(scrapedData.screenshots) ? scrapedData.screenshots.slice(0, 8) : [];
+    const stored = [];
+    for (let i = 0; i < original.length; i++) {
+        const url = original[i];
+        try {
+            const ext = path.extname(new URL(url).pathname) || '.jpg';
+            const file = path.join(mediaDir, `${slug}-shot-${String(i + 1).padStart(2, '0')}${ext}`);
+            await downloadToFile(url, file);
+            if (dryRun) {
+                stored.push(url);
+            } else {
+                const folderPath = `Screenshots/${titleFolder}`;
+                const folderId = await resolveFolderPath(accessToken, folderPath, refreshToken);
+                const up = await uploadFileToHamrahi(accessToken, file, folderId, path.basename(file), refreshToken);
+                stored.push(up?.public_url || url);
+            }
+            fs.rmSync(file, { force: true });
+        } catch (e) {
+            console.warn(`    ⚠️ screenshot ${i + 1} could not be stored: ${e.message}`);
+            stored.push(url);
+        }
+    }
+    if (stored.length) {
+        scrapedData.screenshots = stored;
+        scrapedData.banner_image = stored[0];
+        console.log(`    🖼️  ${stored.length} screenshot(s) kept for ${cfg.title} (${dryRun ? 'dry run' : `AbreHamrahi/Screenshots/${titleFolder}`})`);
+    }
+    return scrapedData;
+}
+
 // ------------------------------------------------------------------ main
 
 async function run() {
@@ -446,6 +514,7 @@ async function run() {
         banner_image: screenshots[0] || steam?.cover_image || ign?.cover_image || null,
         screenshots,
         trailer_url: ign?.trailer_url || steam?.trailer_url || null,
+        local_trailer_url: null,
         youtube_id: ign?.youtube_id || steam?.youtube_id || null,
         summary: (primary.description || '').slice(0, 300),
         description: primary.description || steam?.description || '',
@@ -455,6 +524,14 @@ async function run() {
     };
 
     console.log(`    🖼️  Cover: ${scrapedData.cover_image ? 'ok' : 'missing'} | Screenshots: ${screenshots.length} | Trailer: ${scrapedData.trailer_url ? 'yes' : 'no'}`);
+
+    console.log('    ☁️ Authenticating with AbreHamrahi Cloud...');
+    const accessToken = await getAccessToken(refreshToken);
+
+    // the trailer and the screenshots of this game, stored in their own folders there
+    await storeMedia(accessToken, refreshToken, outDir, cfg, scrapedData, {
+        dryRun: params['dry-run-media'] === true || params['dry-run-media'] === 'true',
+    });
 
     // 2. password-protected archive parts
     console.log('    🔒 Packing the NSP into protected archive part(s)...');
@@ -468,7 +545,6 @@ async function run() {
 
     // 3. upload to AbreHamrahi
     console.log('    ☁️ Uploading to AbreHamrahi Cloud...');
-    const accessToken = await getAccessToken(refreshToken);
     const platformFolder = platform === 'Homebrew' ? 'Homebrew' : platform === 'Nintendo Switch 2' ? 'Nintendo_Switch_2' : 'Nintendo_Switch';
     const folderPath = `${platformFolder}/${cleanFolderName(title)}/Base_Game`;
     const folderId = await resolveFolderPath(accessToken, folderPath, refreshToken);
@@ -535,7 +611,7 @@ async function run() {
     });
 }
 
-module.exports = { scrapeIgn, scrapeSteam, createProtectedParts, extractNextData, pickTrailer };
+module.exports = { scrapeIgn, scrapeSteam, createProtectedParts, extractNextData, pickTrailer, storeMedia };
 
 if (require.main === module) {
     run().catch((err) => {

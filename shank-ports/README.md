@@ -47,6 +47,8 @@ printed in the log.
      zip/7z/tar) and the archive files are deleted afterwards to free the runner's disk.
    - **mirrors:** `ports.json` lists two sources per game (`downloadUrls`); if one fails the next one
      is tried.
+   - **archive by content:** the archive type is also read from the file's first bytes, so a `.tar`
+     that arrives without its extension (`.bin`) is still extracted.
 2. **build** (windows) — `build_nsp.cjs` repeats what NX Porting Kit does, without the GUI
    (`ports/shank1/port.json` of `zhtipu/nx-porting-kit`):
    - downloads the port's installer repo (`zhtipu/shankX-nx-installer`) and its NRO + `nsp-loader.zip`
@@ -62,6 +64,9 @@ printed in the log.
      genres, cover and the trailer (best-quality MP4 from the game's first IGN video); Steam's public
      API fills in the 1920×1080 screenshots (IGN's own gallery is drawn in the browser and has no
      server-rendered list, so it cannot be scraped),
+   - downloads the trailer and the screenshots and stores them on AbreHamrahi in their own folder for
+     that game (`Videos/<Game>/` and `Screenshots/<Game>/`), so each game keeps its own media and
+     the page plays our own trailer (`local_trailer_url`) instead of an IGN link,
    - packs the NSP into password-protected 950 MB RAR parts (`.partN.rar`),
    - uploads them to AbreHamrahi: `Nintendo_Switch/<Game>/Base_Game/`,
    - sends everything to `POST /api/v1/games/queue/complete` (new games → `ready_for_ai`).
