@@ -56,7 +56,9 @@ printed in the log.
    - runs `node test/package_node.mjs` (the same code the installer page runs in the browser) to make
      `game_root.nxpack`, the deko3d shaders and the port's NRO from your files,
    - gets `prod.keys` from the Secret, or from the site page when the Secret is empty,
-   - writes `control.nacp` (from `resources/nacp_template.bin`) and the 256×256 JPEG icon,
+   - writes `control.nacp` (from `resources/nacp_template.bin`, publisher `ninten2.ir`) and the
+     256×256 JPEG icon: the game's own icon with a dark strip at the bottom and the centred
+     `ninten2.ir` signature (`brand` in `ports.json`; pass `--no-branding` for the plain icon),
    - packs the NSP with the `hacBrewPack` bundled in `NXPortingKit.zip`.
    Title IDs: Shank `0177110EA0DF0000` (v1.0.2), Shank 2 `0177110EA0DC0000` (v1.0.1).
 3. **publish** (ubuntu) — `publish_port.cjs`:

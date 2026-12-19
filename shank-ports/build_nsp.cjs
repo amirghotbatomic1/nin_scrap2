@@ -145,34 +145,78 @@ function makeNacp(templatePath, title, publisher, version, titleId) {
 }
 
 const ICON_PY = `
+import os
 import sys
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
+
+# args: <game icon> <out jpeg> <brand text, empty for none>
 src, dest = sys.argv[1], sys.argv[2]
-img = Image.open(src)
-sizes = getattr(img, "info", {}).get("sizes")
+brand = sys.argv[3].strip() if len(sys.argv) > 3 else ""
+
+S = 256
+BAR_H = 40
+
+icon = Image.open(src)
+sizes = getattr(icon, "info", {}).get("sizes")
 if sizes:
     try:
-        img.size = max(sizes, key=lambda s: s[0] * s[1])
+        icon.size = max(sizes, key=lambda s: s[0] * s[1])
     except Exception:
         pass
-img = img.convert("RGBA")
-canvas = Image.new("RGB", img.size, (0, 0, 0))
-canvas.paste(img, mask=img.split()[3])
-canvas = canvas.resize((256, 256), Image.LANCZOS)
-canvas.save(dest, "JPEG", quality=95, progressive=False, optimize=False, subsampling=0)
-print("icon ok", canvas.size)
+icon = icon.convert("RGBA")
+canvas = Image.new("RGB", icon.size, (0, 0, 0))
+canvas.paste(icon, mask=icon.split()[3])
+canvas = canvas.resize((S, S), Image.LANCZOS).convert("RGBA")
+
+if brand:
+    # the ninten2.ir signature: a dark strip at the bottom, only the site name, centred
+    overlay = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    d = ImageDraw.Draw(overlay)
+    d.rectangle([0, S - BAR_H, S, S], fill=(10, 12, 18, 225))
+
+    font = None
+    for font_path in (
+        "C:/Windows/Fonts/arialbd.ttf",
+        "C:/Windows/Fonts/segoeuib.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        "/System/Library/Fonts/Supplemental/Verdana Bold.ttf",
+    ):
+        try:
+            if os.path.isfile(font_path):
+                font = ImageFont.truetype(font_path, 22)
+                break
+        except Exception:
+            pass
+    if font is None:
+        try:
+            font = ImageFont.load_default(size=22)
+        except TypeError:
+            font = ImageFont.load_default()
+
+    bbox = d.textbbox((0, 0), brand, font=font)
+    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    tx = (S - tw) // 2 - bbox[0]
+    ty = S - BAR_H + (BAR_H - th) // 2 - bbox[1]
+    d.text((tx + 1, ty + 1), brand, font=font, fill=(0, 0, 0, 170))
+    d.text((tx, ty), brand, font=font, fill=(255, 255, 255, 255))
+    canvas = Image.alpha_composite(canvas, overlay)
+
+out = canvas.convert("RGB")
+out.save(dest, "JPEG", quality=95, progressive=False, optimize=False, subsampling=0)
+print("icon ok", out.size, "brand:", brand or "none")
 `;
 
-function makeIconJavaScript(src, dest, workDir) {
+function makeIconJavaScript(src, dest, workDir, brand = '') {
     const pyFile = path.join(workDir, 'make_icon.py');
     fs.writeFileSync(pyFile, ICON_PY);
     const pythons = process.platform === 'win32' ? ['python', 'py', 'python3'] : ['python3', 'python'];
     for (const py of pythons) {
         if (!whichSync(py)) continue;
-        const res = spawnSync(py, [pyFile, src, dest], { stdio: 'inherit' });
+        const res = spawnSync(py, [pyFile, src, dest, brand || ''], { stdio: 'inherit' });
         if (res.status === 0 && fs.existsSync(dest) && fs.statSync(dest).size > 1000) return;
     }
-    throw new Error('Could not convert the icon (needs Python with Pillow: pip install pillow).');
+    throw new Error('Could not make the icon (needs Python with Pillow: pip install pillow).');
 }
 
 // ------------------------------------------------------------------ main
@@ -314,7 +358,8 @@ async function run() {
 
     const iconSrc = path.join(workDir, 'port-icon' + path.extname(new URL(cfg.iconUrl).pathname || '.png'));
     if (!fs.existsSync(iconSrc)) await fetchTo(cfg.iconUrl, iconSrc);
-    makeIconJavaScript(iconSrc, path.join(stage, 'control', 'icon_AmericanEnglish.dat'), workDir);
+    const brand = params['no-branding'] === true || params['no-branding'] === 'true' ? '' : cfg.brand || '';
+    makeIconJavaScript(iconSrc, path.join(stage, 'control', 'icon_AmericanEnglish.dat'), workDir, brand);
 
     // 5. pack the NSP (the keyset is fitted to what hacBrewPack accepts, then retried)
     console.log('    📦 Packing the NSP with hacBrewPack...');

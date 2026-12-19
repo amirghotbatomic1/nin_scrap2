@@ -4,7 +4,7 @@
     "folder": "shank1-nx",
     "nroName": "shank1.nro",
     "titleId": "0177110EA0DF0000",
-    "publisher": "github.com/zhtipu",
+    "publisher": "ninten2.ir",
     "version": "1.0.2",
     "installerRepo": "zhtipu/shank1-nx-installer",
     "portRepo": "zhtipu/shank1-nx",
@@ -21,14 +21,15 @@
     "downloadUrls": [
       "https://archive.org/download/shank-xbla-xblaplus/Shank_XBLA_XBOX360-XBLAplus.rar",
       "https://archive.org/download/shank-world-xbla/Shank%20(World)%20(XBLA).zip"
-    ]
+    ],
+    "brand": "ninten2.ir"
   },
   "shank2": {
     "title": "Shank 2",
     "folder": "shank2-nx",
     "nroName": "shank2.nro",
     "titleId": "0177110EA0DC0000",
-    "publisher": "github.com/zhtipu",
+    "publisher": "ninten2.ir",
     "version": "1.0.1",
     "installerRepo": "zhtipu/shank2-nx-installer",
     "portRepo": "zhtipu/shank2-nx",
@@ -45,6 +46,7 @@
     "downloadUrls": [
       "https://archive.org/download/shank-2-xbla-xblaplus/Shank_2_XBLA_XBOX360-XBLAplus.tar",
       "https://archive.org/download/shank-world-xbla/Shank%202%20(World)%20(XBLA).zip"
-    ]
+    ],
+    "brand": "ninten2.ir"
   }
 }
