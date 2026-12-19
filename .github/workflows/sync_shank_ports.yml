@@ -64,6 +64,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: 🔎 Locate the Shank port scripts
+        shell: bash
+        run: |
+          DIR=""
+          for d in scripts/youtube-downloader/shank-ports shank-ports . scripts; do
+            if [ -f "$d/download_game.cjs" ]; then DIR="$d"; break; fi
+          done
+          if [ -z "$DIR" ]; then
+            echo "❌ The shank-ports folder was not found in this repository."
+            echo "   Copy scripts/youtube-downloader/shank-ports (from ninten2-blog) next to this repo's sync_games.cjs."
+            exit 1
+          fi
+          echo "SHANK_DIR=$DIR" >> "$GITHUB_ENV"
+          echo "📁 Using the Shank port scripts from: $DIR"
+
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
@@ -77,12 +92,12 @@ jobs:
       - name: Download Shank 1 game files
         env:
           URL: ${{ github.event.inputs.shank1_url }}
-        run: node scripts/youtube-downloader/shank-ports/download_game.cjs --port shank1 --url "$URL" --out build/inputs/shank1
+        run: node "$SHANK_DIR/download_game.cjs" --port shank1 --url "$URL" --out build/inputs/shank1
 
       - name: Download Shank 2 game files
         env:
           URL: ${{ github.event.inputs.shank2_url }}
-        run: node scripts/youtube-downloader/shank-ports/download_game.cjs --port shank2 --url "$URL" --out build/inputs/shank2
+        run: node "$SHANK_DIR/download_game.cjs" --port shank2 --url "$URL" --out build/inputs/shank2
 
       - name: 📦 Upload prepared inputs
         if: always()
@@ -108,6 +123,21 @@ jobs:
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@v4
+
+      - name: 🔎 Locate the Shank port scripts
+        shell: bash
+        run: |
+          DIR=""
+          for d in scripts/youtube-downloader/shank-ports shank-ports . scripts; do
+            if [ -f "$d/download_game.cjs" ]; then DIR="$d"; break; fi
+          done
+          if [ -z "$DIR" ]; then
+            echo "❌ The shank-ports folder was not found in this repository."
+            echo "   Copy scripts/youtube-downloader/shank-ports (from ninten2-blog) next to this repo's sync_games.cjs."
+            exit 1
+          fi
+          echo "SHANK_DIR=$DIR" >> "$GITHUB_ENV"
+          echo "📁 Using the Shank port scripts from: $DIR"
 
       - uses: actions/setup-node@v4
         with:
@@ -168,7 +198,7 @@ jobs:
           } else {
             $url = $env:PROD_KEYS_URL
             if (-not $url) { $url = "https://ninten2.ir/emulators/switch-firmware-keys/download/22" }
-            node scripts/youtube-downloader/shank-ports/fetch_keys.cjs --url $url --out prod.keys
+            node "$env:SHANK_DIR/fetch_keys.cjs" --url $url --out prod.keys
           }
           if (-not (Test-Path prod.keys)) { throw "prod.keys is missing" }
 
@@ -179,7 +209,7 @@ jobs:
           if (-not (Test-Path $json)) { Write-Host "no input for Shank 1, skipping"; exit 0 }
           $j = Get-Content $json -Raw | ConvertFrom-Json
           if ($j.skip) { Write-Host "Shank 1 has no download link, skipping"; exit 0 }
-          node scripts/youtube-downloader/shank-ports/build_nsp.cjs --port shank1 --input "inputs/shank1/$($j.input)" --keys prod.keys --kit kit --work work/shank1 --out out/shank1
+          node "$env:SHANK_DIR/build_nsp.cjs" --port shank1 --input "inputs/shank1/$($j.input)" --keys prod.keys --kit kit --work work/shank1 --out out/shank1
 
       - name: Build Shank 2 NSP
         shell: pwsh
@@ -188,7 +218,7 @@ jobs:
           if (-not (Test-Path $json)) { Write-Host "no input for Shank 2, skipping"; exit 0 }
           $j = Get-Content $json -Raw | ConvertFrom-Json
           if ($j.skip) { Write-Host "Shank 2 has no download link, skipping"; exit 0 }
-          node scripts/youtube-downloader/shank-ports/build_nsp.cjs --port shank2 --input "inputs/shank2/$($j.input)" --keys prod.keys --kit kit --work work/shank2 --out out/shank2
+          node "$env:SHANK_DIR/build_nsp.cjs" --port shank2 --input "inputs/shank2/$($j.input)" --keys prod.keys --kit kit --work work/shank2 --out out/shank2
 
       - name: 📦 Upload Shank 1 NSP
         if: always()
@@ -221,6 +251,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: 🔎 Locate the Shank port scripts
+        shell: bash
+        run: |
+          DIR=""
+          for d in scripts/youtube-downloader/shank-ports shank-ports . scripts; do
+            if [ -f "$d/download_game.cjs" ]; then DIR="$d"; break; fi
+          done
+          if [ -z "$DIR" ]; then
+            echo "❌ The shank-ports folder was not found in this repository."
+            echo "   Copy scripts/youtube-downloader/shank-ports (from ninten2-blog) next to this repo's sync_games.cjs."
+            exit 1
+          fi
+          echo "SHANK_DIR=$DIR" >> "$GITHUB_ENV"
+          echo "📁 Using the Shank port scripts from: $DIR"
+
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
@@ -249,7 +294,7 @@ jobs:
         run: |
           if [ ! -f downloaded/shank1/built.json ]; then echo "Shank 1 was not built, skipping"; exit 0; fi
           NSP=$(node -p "require('./downloaded/shank1/built.json').nsp")
-          node scripts/youtube-downloader/shank-ports/publish_port.cjs \
+          node "$SHANK_DIR/publish_port.cjs" \
             --port shank1 --nsp "downloaded/shank1/$NSP" --out publish/shank1 \
             --platform "${PLATFORM:-Nintendo Switch}" ${TARGET_SITE_URL:+--target-site-url "$TARGET_SITE_URL"}
 
@@ -260,7 +305,7 @@ jobs:
         run: |
           if [ ! -f downloaded/shank2/built.json ]; then echo "Shank 2 was not built, skipping"; exit 0; fi
           NSP=$(node -p "require('./downloaded/shank2/built.json').nsp")
-          node scripts/youtube-downloader/shank-ports/publish_port.cjs \
+          node "$SHANK_DIR/publish_port.cjs" \
             --port shank2 --nsp "downloaded/shank2/$NSP" --out publish/shank2 \
             --platform "${PLATFORM:-Nintendo Switch}" ${TARGET_SITE_URL:+--target-site-url "$TARGET_SITE_URL"}
 

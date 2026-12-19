@@ -32,12 +32,32 @@ const {
     writeResult,
 } = require('./shank_ports_common.cjs');
 
+// hamrahi_uploader.cjs sits next to sync_games.cjs: in scripts/youtube-downloader/ here, or in the
+// repository root when these scripts are copied into a flat worker repository.
+function loadUploader() {
+    const candidates = [
+        '../hamrahi_uploader.cjs',
+        './hamrahi_uploader.cjs',
+        '../../hamrahi_uploader.cjs',
+        path.join(process.cwd(), 'hamrahi_uploader.cjs'),
+        path.join(process.cwd(), 'scripts', 'youtube-downloader', 'hamrahi_uploader.cjs'),
+    ];
+    for (const candidate of candidates) {
+        try {
+            return require(candidate);
+        } catch (e) {
+            if (!/Cannot find module/.test(e.message)) throw e;
+        }
+    }
+    throw new Error('hamrahi_uploader.cjs was not found next to the scripts (keep it beside sync_games.cjs).');
+}
+
 const {
     getAccessToken,
     resolveFolderPath,
     findExistingFileInHamrahi,
     uploadFileToHamrahi,
-} = require('../hamrahi_uploader.cjs');
+} = loadUploader();
 
 // ------------------------------------------------------------------ IGN
 
