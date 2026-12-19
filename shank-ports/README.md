@@ -40,6 +40,13 @@ printed in the log.
    `uc?export=download` endpoint, MEGA via `megadl`, anything else over HTTPS), extracts an archive
    if needed and finds what the port installer wants: a folder with `default.xex` or the STFS
    content package (it checks the `CON `/`LIVE`/`PIRS` header). Result: `input.json`.
+   - **speed:** archive.org is slow per connection, so the download is split into parallel ranges —
+     `aria2c` with 32 connections when it is installed, otherwise the script's own parallel ranges.
+   - **nested archives:** the archive.org XBLAplus RAR is a RAR holding the scene multi-part RAR set
+     (`xp-shank.rar` + `xp-shank.r00…r36`), so inner archives are extracted as well (multi-part sets,
+     zip/7z/tar) and the archive files are deleted afterwards to free the runner's disk.
+   - **mirrors:** `ports.json` lists two sources per game (`downloadUrls`); if one fails the next one
+     is tried.
 2. **build** (windows) — `build_nsp.cjs` repeats what NX Porting Kit does, without the GUI
    (`ports/shank1/port.json` of `zhtipu/nx-porting-kit`):
    - downloads the port's installer repo (`zhtipu/shankX-nx-installer`) and its NRO + `nsp-loader.zip`
@@ -58,6 +65,18 @@ printed in the log.
    - packs the NSP into password-protected 950 MB RAR parts (`.partN.rar`),
    - uploads them to AbreHamrahi: `Nintendo_Switch/<Game>/Base_Game/`,
    - sends everything to `POST /api/v1/games/queue/complete` (new games → `ready_for_ai`).
+
+## Where the game files come from
+
+`ports.json` points at the archive.org copies of the Xbox Live Arcade packages (`58410A62` / `5841120C`)
+— the only source that works without a browser or a Cloudflare check. Other sites that have the same
+two XBLA packages, if archive.org is slow for you:
+
+- Vimm's Lair (Xbox 360 Digital): `https://vimm.net/vault/?p=list&q=shank` → *Shank* (XBLA) and
+  *Shank 2* (XBLA) — fast, but the page has a "Checking if you are human" step, so it is manual.
+- romsfun: `https://romsfun.com/roms/xbox-360/shank.html` and `…/shank-2-2.html` — No-Intro (XBLA)
+  1.78 G / 1.17 G, needs sign-in.
+- retrovault.ch: `https://retrovault.ch/rom/shank-c33` and `…/shank-2-c33`.
 
 ## Running a step locally
 

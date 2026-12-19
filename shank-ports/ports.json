@@ -17,7 +17,11 @@
     "steamQuery": "Shank",
     "downloadUrl": "https://archive.org/download/shank-xbla-xblaplus/Shank_XBLA_XBOX360-XBLAplus.rar",
     "downloadMirror": "https://archive.org/download/shank-world-xbla/Shank%20(World)%20(XBLA).zip",
-    "downloadSource": "https://archive.org/details/shank-xbla-xblaplus"
+    "downloadSource": "https://archive.org/details/shank-xbla-xblaplus",
+    "downloadUrls": [
+      "https://archive.org/download/shank-xbla-xblaplus/Shank_XBLA_XBOX360-XBLAplus.rar",
+      "https://archive.org/download/shank-world-xbla/Shank%20(World)%20(XBLA).zip"
+    ]
   },
   "shank2": {
     "title": "Shank 2",
@@ -37,6 +41,10 @@
     "steamQuery": "Shank 2",
     "downloadUrl": "https://archive.org/download/shank-2-xbla-xblaplus/Shank_2_XBLA_XBOX360-XBLAplus.tar",
     "downloadMirror": "https://archive.org/download/shank-world-xbla/Shank%202%20(World)%20(XBLA).zip",
-    "downloadSource": "https://archive.org/details/shank-2-xbla-xblaplus"
+    "downloadSource": "https://archive.org/details/shank-2-xbla-xblaplus",
+    "downloadUrls": [
+      "https://archive.org/download/shank-2-xbla-xblaplus/Shank_2_XBLA_XBOX360-XBLAplus.tar",
+      "https://archive.org/download/shank-world-xbla/Shank%202%20(World)%20(XBLA).zip"
+    ]
   }
 }

@@ -24,9 +24,10 @@ const {
     ensureDir,
     whichSync,
     httpGetText,
-    downloadToFile,
+    downloadFast,
     isArchiveName,
     extractArchive,
+    extractNested,
     stripTopLevel,
     findGameInput,
     sanitizeFilename,
@@ -121,7 +122,7 @@ async function resolveDownload(url, dir, portCfg) {
     }
     const target = path.join(dir, sanitizeFilename(nameHint));
     console.log(`    📥 Downloading to ${target}...`);
-    return (await downloadToFile(url, target, {
+    return (await downloadFast(url, target, {
         onProgress: (p) =>
             console.log(`    ⏳ ${p.percent}% [${formatBytes(p.downloaded)} / ${formatBytes(p.total)}]`),
     })).path;
@@ -157,7 +158,33 @@ async function run() {
         downloaded = path.resolve(String(params.file));
         if (!fs.existsSync(downloaded)) throw new Error(`Local file not found: ${downloaded}`);
     } else {
-        downloaded = await resolveDownload(String(url), outDir, cfg);
+        const candidates = [];
+        if (typeof params.url === 'string' && params.url) candidates.push(params.url);
+        else candidates.push(...(cfg.downloadUrls || [cfg.downloadUrl]).filter(Boolean));
+
+        let lastError = null;
+        for (let i = 0; i < candidates.length && !downloaded; i++) {
+            const candidate = candidates[i];
+            console.log(`    🔗 Source ${i + 1}/${candidates.length}: ${candidate}`);
+            try {
+                downloaded = await resolveDownload(candidate, outDir, cfg);
+            } catch (e) {
+                lastError = e;
+                console.warn(`    ⚠️ Source ${i + 1} failed: ${e.message}`);
+                // clean up the half downloaded file so the next source starts fresh
+                for (const f of fs.existsSync(outDir) ? fs.readdirSync(outDir) : []) {
+                    const fp = path.join(outDir, f);
+                    if (fs.statSync(fp).isFile()) {
+                        try {
+                            fs.unlinkSync(fp);
+                        } catch {
+                            /* ignore */
+                        }
+                    }
+                }
+            }
+        }
+        if (!downloaded) throw lastError || new Error('No download source worked.');
     }
 
     const stat = fs.statSync(downloaded);
@@ -181,7 +208,15 @@ async function run() {
         console.log(`    🗜️  Extracting archive...`);
         fs.rmSync(extractDir, { recursive: true, force: true });
         extractArchive(downloaded, extractDir);
-        searchRoot = stripTopLevel(extractDir);
+        stripTopLevel(extractDir);
+        console.log(`    🗜️  Looking for archives inside (multi-part RAR sets, zips)...`);
+        extractNested(extractDir);
+        try {
+            fs.unlinkSync(downloaded);
+        } catch {
+            /* ignore */
+        }
+        searchRoot = extractDir;
     }
 
     const gameInput = findGameInput(searchRoot, cfg.gameTitleIds);

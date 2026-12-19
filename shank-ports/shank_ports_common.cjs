@@ -167,6 +167,123 @@ async function downloadToFile(urlStr, destPath, { onProgress = null } = {}) {
     return { path: destPath, size: fs.statSync(destPath).size, url: res.url };
 }
 
+// ---------------------------------------------------------------- fast download
+
+/**
+ * Parallel ranged download: archive.org gives ~50 KB/s per connection, so the file is pulled in
+ * several ranges at once. aria2c is used when it is installed (16 connections), otherwise the ranges
+ * are fetched by this script.
+ */
+async function downloadFast(urlStr, destPath, { onProgress = null, connections = 8 } = {}) {
+    ensureDir(path.dirname(destPath));
+
+    if (whichSync('aria2c') && connections > 1) {
+        console.log(`    ⚡ aria2c with ${connections * 2} connections`);
+        const dir = path.dirname(destPath);
+        const name = path.basename(destPath);
+        const res = spawnSync(
+            'aria2c',
+            [
+                `-x${connections * 2}`,
+                `-s${connections * 2}`,
+                '-j5',
+                '-k1M',
+                '--continue=true',
+                '--allow-overwrite=true',
+                '--auto-file-renaming=false',
+                '--file-allocation=none',
+                '--summary-interval=15',
+                '--console-log-level=warn',
+                '--retry-wait=3',
+                '--max-tries=5',
+                '--connect-timeout=30',
+                '--timeout=60',
+                '-d',
+                dir,
+                '-o',
+                name,
+                urlStr,
+            ],
+            { stdio: 'inherit' }
+        );
+        if (res.status === 0 && fs.existsSync(destPath) && fs.statSync(destPath).size > 0) {
+            return { path: destPath, size: fs.statSync(destPath).size, url: urlStr };
+        }
+        console.warn('    ⚠️ aria2c failed, falling back to the built-in parallel download...');
+    }
+
+    // Probe: total size and the final (redirected) URL
+    const probe = await requestRaw(urlStr, { headers: { Range: 'bytes=0-0' }, timeoutMs: 90000 });
+    probe.stream.resume();
+    const finalUrl = probe.url || urlStr;
+    const rangeHeader = probe.headers['content-range'];
+    let total = rangeHeader ? parseInt(String(rangeHeader).split('/').pop(), 10) : parseInt(probe.headers['content-length'] || '0', 10);
+    if (!Number.isFinite(total) || total < 16 * 1024 * 1024) {
+        return downloadToFile(urlStr, destPath, { onProgress });
+    }
+
+    const parts = Math.max(2, Math.min(connections, 16));
+    const chunk = Math.ceil(total / parts);
+    fs.writeFileSync(destPath, Buffer.alloc(0));
+    fs.truncateSync(destPath, total);
+    const fd = fs.openSync(destPath, 'r+');
+    let done = 0;
+    let lastTick = Date.now();
+    console.log(`    ⚡ ${parts} parallel range connections (${formatBytes(total)})`);
+
+    const fetchRange = async (start, end) => {
+        let pos = start;
+        let failures = 0;
+        while (pos <= end) {
+            try {
+                const res = await requestRaw(urlStr, { headers: { Range: `bytes=${pos}-${end}` }, timeoutMs: 180000 });
+                if (res.status !== 206 && res.status !== 200) {
+                    res.stream.resume();
+                    throw new Error(`range HTTP ${res.status}`);
+                }
+                for await (const c of res.stream) {
+                    if (pos + c.length - 1 > end) {
+                        const slice = c.subarray(0, end - pos + 1);
+                        fs.writeSync(fd, slice, 0, slice.length, pos);
+                        pos += slice.length;
+                        done += slice.length;
+                        break;
+                    }
+                    fs.writeSync(fd, c, 0, c.length, pos);
+                    pos += c.length;
+                    done += c.length;
+                    if (onProgress && Date.now() - lastTick > 2000) {
+                        lastTick = Date.now();
+                        onProgress({ downloaded: done, total, percent: Math.floor((done / total) * 100) });
+                    }
+                }
+            } catch (e) {
+                failures++;
+                if (failures > 4) throw e;
+                console.warn(`    ⚠️ range ${start}-${end} retry ${failures}: ${e.message}`);
+                await new Promise((r) => setTimeout(r, 3000 * failures));
+            }
+        }
+    };
+
+    try {
+        const jobs = [];
+        for (let i = 0; i < parts; i++) {
+            const start = i * chunk;
+            const end = Math.min(total - 1, start + chunk - 1);
+            if (start > end) break;
+            jobs.push(fetchRange(start, end));
+        }
+        await Promise.all(jobs);
+    } finally {
+        fs.closeSync(fd);
+    }
+
+    const size = fs.statSync(destPath).size;
+    if (size !== total) throw new Error(`Parallel download size mismatch (${size} vs ${total})`);
+    return { path: destPath, size, url: finalUrl };
+}
+
 // ---------------------------------------------------------------- archives
 
 function isArchiveName(name) {
@@ -215,6 +332,71 @@ function extractArchive(archivePath, destDir) {
         }
     }
     throw new Error(`Could not extract ${path.basename(archivePath)}: ${lastErr ? lastErr.message : 'empty output'}`);
+}
+
+/**
+ * Inner archives: the archive.org "XBLAplus" RARs are a RAR holding a multi-volume RAR set
+ * (xp-shank.rar + xp-shank.r00 ... r36), so the game package is one level deeper.
+ */
+function findNestedArchives(dir) {
+    const files = walkFiles(dir);
+    const lower = new Set(files.map((f) => path.basename(f).toLowerCase()));
+    const picks = [];
+
+    for (const f of files) {
+        const base = path.basename(f);
+        const low = base.toLowerCase();
+        // part1.rar / .part01.rar of a multi-volume set
+        if (/\.part0*1\.rar$/i.test(low)) {
+            picks.push(f);
+            continue;
+        }
+        // the classic set: xp-shank.rar with xp-shank.r00 next to it
+        if (low.endsWith('.rar') && !/\.part\d+\.rar$/i.test(low)) {
+            const stem = low.replace(/\.rar$/, '');
+            if (lower.has(`${stem}.r00`)) {
+                picks.push(f);
+                continue;
+            }
+        }
+        // single archive
+        if (/\.(zip|7z|tar|tgz)$/i.test(low)) picks.push(f);
+    }
+    return [...new Set(picks)];
+}
+
+function deleteArchiveSet(archivePath) {
+    const dir = path.dirname(archivePath);
+    const base = path.basename(archivePath);
+    const low = base.toLowerCase();
+    const stem = low.replace(/\.(rar|zip|7z|tar|tgz)$/i, '');
+    for (const f of fs.readdirSync(dir)) {
+        const fl = f.toLowerCase();
+        if (fl === low || fl.startsWith(`${stem}.r`) && /^(r\d{2,3}|part\d+\.rar)$/i.test(fl.slice(stem.length + 1))) {
+            try {
+                fs.unlinkSync(path.join(dir, f));
+            } catch {
+                /* ignore */
+            }
+        }
+    }
+}
+
+/**
+ * Extracts inner archives as well (and deletes the archive files afterwards to save disk space).
+ */
+function extractNested(dir, depth = 0) {
+    if (depth > 3) return dir;
+    const nested = findNestedArchives(dir);
+    for (const archive of nested) {
+        const out = `${archive}.extracted`;
+        fs.rmSync(out, { recursive: true, force: true });
+        console.log(`    🗜️  Extracting inner archive: ${path.basename(archive)}`);
+        extractArchive(archive, out);
+        deleteArchiveSet(archive);
+        extractNested(out, depth + 1);
+    }
+    return dir;
 }
 
 function walkFiles(dir, out = []) {
@@ -348,8 +530,10 @@ module.exports = {
     httpGetText,
     httpGetJson,
     downloadToFile,
+    downloadFast,
     isArchiveName,
     extractArchive,
+    extractNested,
     stripTopLevel,
     walkFiles,
     findGameInput,
