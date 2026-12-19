@@ -23,6 +23,7 @@ const {
     extractArchive,
     walkFiles,
     writeResult,
+    sanitizeProdKeys,
 } = require('./shank_ports_common.cjs');
 
 const DEFAULT_KEYS_URL = 'https://ninten2.ir/emulators/switch-firmware-keys/download/22';
@@ -33,28 +34,6 @@ function looksLikeProdKeys(text) {
 
 function keyCount(text) {
     return (text.match(/^\s*[a-z0-9_]+\s*=/gim) || []).length;
-}
-
-/**
- * hacBrewPack checks every key's length. The keys archive of the site carries 33 keys with an
- * extra "00" at the end (34 hex digits instead of 32: mariko_master_kek_source_05..15,
- * master_kek_source_06..15), which makes hacBrewPack stop with
- * "Key (…) must be 32 hex digits!". Those trailing zeros are dropped; every other length
- * (32, 64, 512 for ssl_rsa_key, 1056 for eticket_rsa_keypair) is left alone.
- */
-function normalizeProdKeys(text) {
-    let fixed = 0;
-    const lines = text.split(/\r?\n/).map((line) => {
-        const m = line.match(/^(\s*)([A-Za-z0-9_]+)(\s*=\s*)([0-9a-fA-F]+)(\s*)$/);
-        if (!m) return line;
-        const [, pre, key, eq, value, post] = m;
-        if (value.length === 34 && /00$/.test(value)) {
-            fixed++;
-            return `${pre}${key}${eq}${value.slice(0, 32)}${post}`;
-        }
-        return line;
-    });
-    return { text: lines.join('\n'), fixed };
 }
 
 async function run() {
@@ -95,13 +74,12 @@ async function run() {
 
     const chosen = candidates[0];
     const rawText = fs.readFileSync(chosen, 'utf8');
-    const { text, fixed } = normalizeProdKeys(rawText);
+    const { text, report } = sanitizeProdKeys(rawText);
     fs.mkdirSync(path.dirname(outPath), { recursive: true });
     fs.writeFileSync(outPath, text);
     console.log(
-        `    ✅ prod.keys ready: ${path.basename(outPath)} (${keyCount(text)} keys` +
-            (fixed ? `, ${fixed} keys with a trailing "00" fixed for hacBrewPack` : '') +
-            ')'
+        `    ✅ prod.keys ready: ${path.basename(outPath)} (${keyCount(text)} keys; ` +
+            `${report.cut} cut to the size hacBrewPack expects, ${report.dropped} malformed key(s) dropped)`
     );
 
     // clean up the temporary download/extract folder

@@ -34,7 +34,64 @@ const {
     stripTopLevel,
     walkFiles,
     writeResult,
+    sanitizeProdKeys,
 } = require('./shank_ports_common.cjs');
+
+// ------------------------------------------------------------------ keys, as hacBrewPack wants them
+
+function parseKeys(text) {
+    const entries = [];
+    for (const line of text.split(/\r?\n/)) {
+        const m = line.match(/^\s*([A-Za-z0-9_]+)\s*=\s*([0-9a-fA-F]+)\s*$/);
+        if (m) entries.push({ name: m[1], value: m[2] });
+    }
+    return entries;
+}
+
+/**
+ * hacBrewPack checks every key's length while it loads the keyset and stops with
+ * "Key (<value>) must be N hex digits!" on the first one that is off. Rather than guessing its
+ * table for every key name, the keyset is written with the size the tool itself asks for and the
+ * pack is retried until the tool accepts it: a longer value is cut from the end, a shorter one is
+ * padded with zeros, and every correction is reported by key name (never by key material).
+ */
+function packWithKeyset(hacbrewpack, baseArgs, keysetPath, keysText) {
+    const entries = parseKeys(keysText);
+    if (!entries.length) throw new Error('prod.keys has no keys in it.');
+    const sizes = new Map();
+    // keys with a stray extra byte (the site's archive has 33 of them): 34 hex digits -> 32
+    for (const e of entries) if (e.value.length === 34) sizes.set(e.name, 32);
+
+    for (let attempt = 0; attempt < 100; attempt++) {
+        const text =
+            entries
+                .map((e) => {
+                    let v = e.value;
+                    const want = sizes.get(e.name);
+                    if (want && v.length !== want) v = v.length > want ? v.slice(0, want) : v.padEnd(want, '0');
+                    return `${e.name} = ${v}`;
+                })
+                .join('\n') + '\n';
+        fs.writeFileSync(keysetPath, text);
+
+        const res = spawnSync(hacbrewpack, baseArgs, { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
+        const out = `${res.stdout || ''}${res.stderr || ''}`;
+        const m = out.match(/Key \(([0-9a-fA-F]+)\) must be (\d+) hex digits/i);
+        if (m && res.status !== 0) {
+            const value = m[1].toLowerCase();
+            const need = parseInt(m[2], 10);
+            const hit = entries.find((e) => e.value.toLowerCase() === value);
+            if (hit && sizes.get(hit.name) !== need) {
+                console.log(`    🔑 hacBrewPack wants ${hit.name} at ${need} hex digits (it has ${hit.value.length})`);
+                sizes.set(hit.name, need);
+                continue;
+            }
+        }
+        process.stdout.write(out);
+        return res;
+    }
+    throw new Error('hacBrewPack kept refusing the keyset after 100 corrections.');
+}
 
 const NACPTEMPLATE_URL =
     'https://raw.githubusercontent.com/zhtipu/nx-porting-kit/main/resources/nacp_template.bin';
@@ -147,6 +204,16 @@ async function run() {
     console.log(`    🧰 node:        ${nodeExe}`);
     console.log(`    🧰 hacBrewPack: ${hacbrewpack}`);
 
+    // hacBrewPack stops on any key whose length is not the one it expects, so the keyset is
+    // checked (and corrected) here, whatever it came from: the PROD_KEYS secret or the site.
+    const keysetPath = path.join(workDir, 'prod.keys.hacbrewpack');
+    const rawKeys = fs.readFileSync(keysPath, 'utf8');
+    {
+        const entries = parseKeys(rawKeys);
+        const odd = entries.filter((e) => e.value.length === 34).length;
+        console.log(`    🔑 keyset: ${entries.length} keys${odd ? `, ${odd} with a stray extra byte (fixed)` : ''}`);
+    }
+
     // 1. installer of the port (the same code the browser page runs)
     const installerDir = path.join(workDir, 'installer');
     if (!fs.existsSync(path.join(installerDir, 'test', 'package_node.mjs'))) {
@@ -249,33 +316,38 @@ async function run() {
     if (!fs.existsSync(iconSrc)) await fetchTo(cfg.iconUrl, iconSrc);
     makeIconJavaScript(iconSrc, path.join(stage, 'control', 'icon_AmericanEnglish.dat'), workDir);
 
-    // 5. pack the NSP
+    // 5. pack the NSP (the keyset is fitted to what hacBrewPack accepts, then retried)
     console.log('    📦 Packing the NSP with hacBrewPack...');
-    runCmd(
-        hacbrewpack,
-        [
-            '--keyset',
-            path.resolve(keysPath),
-            '--titleid',
-            cfg.titleId.toLowerCase(),
-            '--exefsdir',
-            'exefs',
-            '--romfsdir',
-            'romfs',
-            '--controldir',
-            'control',
-            '--nologo',
-            '--nspdir',
-            'out',
-            '--ncadir',
-            'nca',
-            '--tempdir',
-            'temp',
-            '--backupdir',
-            'backup',
-        ],
-        { cwd: stage }
-    );
+    const packArgs = [
+        '--keyset',
+        path.resolve(keysetPath),
+        '--titleid',
+        cfg.titleId.toLowerCase(),
+        '--exefsdir',
+        'exefs',
+        '--romfsdir',
+        'romfs',
+        '--controldir',
+        'control',
+        '--nologo',
+        '--nspdir',
+        'out',
+        '--ncadir',
+        'nca',
+        '--tempdir',
+        'temp',
+        '--backupdir',
+        'backup',
+    ];
+    const previousCwd = process.cwd();
+    process.chdir(stage);
+    let packRes;
+    try {
+        packRes = packWithKeyset(hacbrewpack, packArgs, keysetPath, rawKeys);
+    } finally {
+        process.chdir(previousCwd);
+    }
+    if (packRes.status !== 0) throw new Error(`hacBrewPack exited with code ${packRes.status}`);
 
     const built = fs.readdirSync(path.join(stage, 'out')).filter((f) => /\.nsp$/i.test(f));
     if (!built.length) throw new Error('hacBrewPack finished but no NSP came out (check prod.keys).');

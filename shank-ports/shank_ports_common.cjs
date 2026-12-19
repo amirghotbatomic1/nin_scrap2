@@ -456,6 +456,60 @@ function findGameInput(searchRoot, titleIds = []) {
     return null;
 }
 
+// ---------------------------------------------------------------- prod.keys
+
+/**
+ * The size hacBrewPack expects for each key, in hex digits (its Keys.cs table: 16 byte keys, and the
+ * few larger ones). hacBrewPack stops with "Key (…) must be 32 hex digits!" as soon as one key is off.
+ */
+function expectedKeyHexLength(name) {
+    const n = String(name || '').toLowerCase();
+    if (n === 'ssl_rsa_key') return 512;
+    if (n === 'eticket_rsa_keypair') return 1056;
+    if (n === 'header_key' || n === 'header_key_source') return 64;
+    if (/^bis_key(_source)?_\d+$/.test(n)) return 64;
+    return 32;
+}
+
+/**
+ * Makes any prod.keys acceptable to hacBrewPack, whatever its source (the keys archive of the site
+ * carries 33 keys with an extra "00" at the end): a longer value is cut to the size of its key, a
+ * short one is padded, and a key that cannot be fixed is dropped (except the ones a pack needs).
+ * Every correction is reported by name, never by key material.
+ */
+function sanitizeProdKeys(text) {
+    const report = { total: 0, cut: 0, dropped: 0, droppedNames: [], padded: 0 };
+    const essential = /^(header_key|aes_kek_generation_source|aes_key_generation_source|key_area_key_application_0\d|titlekek_0\d|master_key_0\d|bis_key_0\d)$/i;
+    const out = [];
+    for (const line of text.split(/\r?\n/)) {
+        const m = line.match(/^(\s*)([A-Za-z0-9_]+)(\s*=\s*)([0-9a-fA-F]+)(\s*)$/);
+        if (!m) {
+            out.push(line);
+            continue;
+        }
+        const [, pre, key, eq, value, post] = m;
+        report.total++;
+        const want = expectedKeyHexLength(key);
+        let v = value;
+        if (v.length > want) {
+            v = v.slice(0, want);
+            report.cut++;
+            console.log(`    ✂️  ${key}: ${value.length} -> ${want} hex digits`);
+        } else if (v.length < want) {
+            if (!essential.test(key)) {
+                report.dropped++;
+                report.droppedNames.push(`${key} (${value.length} hex)`);
+                continue;
+            }
+            v = v.padEnd(want, '0');
+            report.padded++;
+            console.log(`    ➕ ${key}: ${value.length} -> ${want} hex digits`);
+        }
+        out.push(`${pre}${key}${eq}${v}${post}`);
+    }
+    return { text: out.join('\n'), report };
+}
+
 // ---------------------------------------------------------------- site API
 
 function apiRequest(baseUrl, token, endpoint, method = 'GET', data = null) {
@@ -542,4 +596,6 @@ module.exports = {
     findGameInput,
     apiRequest,
     writeResult,
+    expectedKeyHexLength,
+    sanitizeProdKeys,
 };
