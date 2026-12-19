@@ -1265,6 +1265,8 @@ async function run() {
                 if (u.includes('share.zip')) return 102;
                 if (u.includes('vikingfile.com')) return 100;
                 if (u.includes('1fichier.com')) return 85;
+                if (u.includes('send.now')) return 60; // NSWVault host - Cloudflare protected page
+                if (u.includes('rapidgator')) return 55; // NSWVault host - needs free-slot countdown
                 if (u.includes('mediafire.com')) return 80;
                 if (u.includes('megaup.net')) return 75;
                 if (u.includes('gofile.io')) return 70;

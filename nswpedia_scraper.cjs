@@ -487,6 +487,50 @@ async function searchGames(query, limit = 10, source = 'all') {
         }
     }
 
+    // 5. Search NSWVault (nswvault.com) — <article class="game-card"> cards
+    if ((source === 'all' || source === 'nswvault') && results.length < limit) {
+        try {
+            const nswvSearchUrl = `https://nswvault.com/?s=${encodeURIComponent(query)}`;
+            const response = await fetchUrl(nswvSearchUrl, { referer: 'https://nswvault.com/' });
+            const html = response.body;
+
+            const cardRegex = /<article\b[^>]*class=['"][^'"]*game-card[^'"]*['"][^>]*>([\s\S]*?)<\/article>/gi;
+            let match;
+
+            while ((match = cardRegex.exec(html)) !== null && results.length < limit) {
+                const block = match[1];
+                const linkMatch = block.match(/<a\b[^>]*\bhref=['"](https:\/\/nswvault\.com\/nintendo-switch\/roms\/[^'"]+)['"]/i);
+                if (!linkMatch) continue;
+
+                const url = linkMatch[1];
+                if (seenUrls.has(url)) continue;
+                seenUrls.add(url);
+
+                const imgMatch = block.match(/<img[^>]+src=['"]([^'"]+)['"]/i);
+                const titleMatch = block.match(/<h[23][^>]*>([\s\S]*?)<\/h[23]>/i) ||
+                                   block.match(/class=['"][^'"]*card-title[^'"]*['"][^>]*>([\s\S]*?)<\//i);
+
+                let rawTitle = titleMatch ? stripHtml(titleMatch[1]) : '';
+                if (!rawTitle) {
+                    const fallbackSlug = url.split('/').filter(Boolean).pop() || '';
+                    rawTitle = fallbackSlug.replace(/\.html$/i, '').replace(/-/g, ' ').replace(/\b\w/g, l => l.toUpperCase());
+                }
+
+                const cover = imgMatch ? imgMatch[1] : null;
+
+                results.push({
+                    title: rawTitle,
+                    url,
+                    cover,
+                    badges: ['Switch'],
+                    source: 'NSWVault'
+                });
+            }
+        } catch (err) {
+            // Ignore NSWVault search error
+        }
+    }
+
     return results;
 }
 
@@ -619,6 +663,52 @@ async function getLatestGames(page = 1, limit = 12, source = 'all') {
             }
         } catch (err) {
             // Ignore NXBrew listing error
+        }
+    }
+
+    if ((source === 'all' || source === 'nswvault') && results.length < limit) {
+        try {
+            const nswvCatUrl = page > 1
+                ? `https://nswvault.com/nintendo-switch/roms/page/${page}`
+                : `https://nswvault.com/nintendo-switch/roms`;
+
+            const response = await fetchUrl(nswvCatUrl, { referer: 'https://nswvault.com/' });
+            const html = response.body;
+
+            const cardRegex = /<article\b[^>]*class=['"][^'"]*game-card[^'"]*['"][^>]*>([\s\S]*?)<\/article>/gi;
+            let match;
+
+            while ((match = cardRegex.exec(html)) !== null && results.length < limit) {
+                const block = match[1];
+                const linkMatch = block.match(/<a\b[^>]*\bhref=['"](https:\/\/nswvault\.com\/nintendo-switch\/roms\/[^'"]+)['"]/i);
+                if (!linkMatch) continue;
+
+                const url = linkMatch[1];
+                if (seenUrls.has(url)) continue;
+                seenUrls.add(url);
+
+                const imgMatch = block.match(/<img[^>]+src=['"]([^'"]+)['"]/i);
+                const titleMatch = block.match(/<h[23][^>]*>([\s\S]*?)<\/h[23]>/i) ||
+                                   block.match(/class=['"][^'"]*card-title[^'"]*['"][^>]*>([\s\S]*?)<\//i);
+
+                let rawTitle = titleMatch ? stripHtml(titleMatch[1]) : '';
+                if (!rawTitle) {
+                    const fallbackSlug = url.split('/').filter(Boolean).pop() || '';
+                    rawTitle = fallbackSlug.replace(/\.html$/i, '').replace(/-/g, ' ').replace(/\b\w/g, l => l.toUpperCase());
+                }
+
+                const cover = imgMatch ? imgMatch[1] : null;
+
+                results.push({
+                    title: rawTitle,
+                    url,
+                    cover,
+                    badges: ['Switch'],
+                    source: 'NSWVault'
+                });
+            }
+        } catch (err) {
+            // Ignore NSWVault listing error
         }
     }
 
@@ -1034,6 +1124,11 @@ async function resolveDirectDownloadLink(downloadListUrl, options = {}) {
             targetUrl = directMatch[1].replace(/&amp;/g, '&');
         }
 
+        // Decode HTML entities inside URLs (e.g. 1Fichier links rendered as &#038;af=...)
+        if (targetUrl) {
+            targetUrl = targetUrl.replace(/&#0*38;(?!\d)|&#x0*26;/gi, '&').replace(/&amp;/g, '&');
+        }
+
         if (targetUrl) {
             // Check if URL points to share.zip which requires solving Cap captcha
             if (targetUrl.includes('share.zip/file/')) {
@@ -1411,6 +1506,14 @@ async function scrapeGame(gameUrl, options = { resolveMirrors: true, concurrency
         const nxDesc = mainHtml.match(/<strong>Description:<\/strong>([^<]*|[\s\S]*?<\/p>)/i);
         if (nxDesc) {
             description = stripHtml(nxDesc[1]).trim();
+        }
+    }
+
+    // NSWVault description: <h2 ...>About<svg ...></svg></h2><div class="prose-game ...">paragraphs</div>
+    if (!description && /nswvault\.com/i.test(gameUrl)) {
+        const nswvDesc = mainHtml.match(/<h2[^>]*>\s*About[^<]*[\s\S]*?<\/h2>\s*<div[^>]*class=['"][^'"]*prose-game[^'"]*['"][^>]*>([\s\S]*?)<\/div>/i);
+        if (nswvDesc) {
+            description = stripHtml(nswvDesc[1]).trim();
         }
     }
 
