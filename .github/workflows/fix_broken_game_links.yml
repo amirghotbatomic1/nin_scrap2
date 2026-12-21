@@ -1,10 +1,13 @@
 name: 🔧 Re-upload Broken Game Links
 
 # Manual workflow. For every affected game it downloads the files from
-# AbreHamrahi through the authenticated API, uploads byte-identical copies
-# into "<GameFolder>_new", verifies the new public links, updates the site
-# through the existing /api/v1/games/queue/sync-files endpoint, and only then
-# deletes the old cloud folder.
+# AbreHamrahi through the authenticated API. With "repack" enabled (default)
+# each archive series is extracted, an ninten2.ir intro TXT is added, and the
+# content is re-packed into password-protected RAR parts using the same
+# pipeline as sync_games.yml; otherwise byte-identical copies are uploaded.
+# New public links are verified, the site is updated through the existing
+# /api/v1/games/queue/sync-files endpoint, and only then is the old cloud
+# folder deleted.
 on:
   workflow_dispatch:
     inputs:
@@ -32,6 +35,21 @@ on:
         description: 'Parallel 5MB chunk uploads per file (1-16)'
         required: false
         default: '4'
+        type: string
+      repack:
+        description: 'Extract downloaded archive, add ninten2.ir intro TXT, re-pack as password-protected RAR (like sync_games)'
+        required: false
+        default: true
+        type: boolean
+      zip_password:
+        description: 'Password for the re-packed archives'
+        required: false
+        default: 'ninten2.ir'
+        type: string
+      part_size_mb:
+        description: 'Maximum size of each re-packed RAR part in MB'
+        required: false
+        default: '2000'
         type: string
 
 permissions:
@@ -112,6 +130,11 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost 2>/dev/null || true
           df -h /
 
+      - name: 📦 Install archive tools (extract + re-pack like sync_games)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y aria2 rar unrar p7zip-full zip unzip
+
       - name: Verify required secrets
         env:
           SITE_URL: ${{ secrets.SITE_URL }}
@@ -134,6 +157,9 @@ jobs:
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
           INPUT_SKIP_DELETE: ${{ inputs.skip_delete }}
           INPUT_UPLOAD_CONCURRENCY: ${{ inputs.upload_concurrency }}
+          INPUT_REPACK: ${{ inputs.repack }}
+          ZIP_PASSWORD: ${{ inputs.zip_password }}
+          PART_SIZE_MB: ${{ inputs.part_size_mb }}
         run: |
           set -euo pipefail
           SCRIPT=""
@@ -160,6 +186,9 @@ jobs:
           ARGS=(--game-id "$INPUT_GAME_ID" --upload-concurrency "$INPUT_UPLOAD_CONCURRENCY")
           if [ "$INPUT_DRY_RUN" = "true" ]; then ARGS+=(--dry-run); fi
           if [ "$INPUT_SKIP_DELETE" = "true" ]; then ARGS+=(--skip-delete); fi
+          if [ "$INPUT_REPACK" = "true" ]; then ARGS+=(--repack); fi
+          if [ -n "$ZIP_PASSWORD" ]; then ARGS+=(--zip-password "$ZIP_PASSWORD"); fi
+          if [ -n "$PART_SIZE_MB" ]; then ARGS+=(--part-size-mb "$PART_SIZE_MB"); fi
           node "$SCRIPT" "${ARGS[@]}"
 
       - name: Upload run report

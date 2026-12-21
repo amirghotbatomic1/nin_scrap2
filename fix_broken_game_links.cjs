@@ -8,16 +8,21 @@
  *   1. Find the game folder under Nintendo_Switch and create/ensure "<folder>_new".
  *   2. Download every file from the old folder via the authenticated cloud API
  *      (public old links are blocked with 403 "file is unsafe").
- *   3. Upload byte-for-byte copies into "<folder>_new" preserving subfolders.
+ *   3. By default: upload byte-for-byte copies into "<folder>_new" preserving subfolders.
+ *      With --repack: download all parts of a series, extract the archive, add an
+ *      ninten2.ir intro TXT, then re-pack into password-protected RAR parts
+ *      (same packaging pipeline as sync_games.cjs) and upload those instead.
  *   4. Create + verify a new public link for every file (1-byte Range GET, expect 206).
  *   5. Send the full files array to the existing POST /api/v1/games/queue/sync-files.
  *   6. Only after upload + link verification + site update succeed, delete the old folder.
  *
- * Safe to re-run: files already present in "_new" with the same size are reused.
+ * Safe to re-run: files already present in "_new" with the same size are reused
+ * (byte-copy mode only; repack mode always rebuilds the archives).
  *
  * Usage:
  *   node scripts/fix_broken_game_links.cjs --game-id 6 --dry-run
  *   node scripts/fix_broken_game_links.cjs --game-id 6
+ *   node scripts/fix_broken_game_links.cjs --game-id 6 --repack
  *   node scripts/fix_broken_game_links.cjs --matrix
  */
 
@@ -26,6 +31,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const { execSync } = require('child_process');
 
 const {
     request,
@@ -67,6 +73,27 @@ const LIMIT_FILES = Math.max(0, parseInt(params['limit-files'] || '0', 10) || 0)
 const UPLOAD_CONCURRENCY = Math.max(1, Math.min(parseInt(params['upload-concurrency'] || '4', 10) || 4, 16));
 // One extra character added to the start of every uploaded filename (keeps .partNN.rar intact).
 const TARGET_NAME_PREFIX = params['name-prefix'] !== undefined ? String(params['name-prefix']) : 'x';
+// Repack mode: extract the downloaded archive(s), drop in an intro TXT for
+// ninten2.ir, then re-pack as password-protected RAR parts (like sync_games.cjs).
+const REPACK = boolParam('repack', false);
+const ZIP_PASSWORD = params['zip-password'] || process.env.ZIP_PASSWORD || 'ninten2.ir';
+const PART_SIZE_MB = Math.max(50, parseInt(params['part-size-mb'] || process.env.PART_SIZE_MB || '2000', 10) || 2000);
+const INTRO_TXT_NAME = params['intro-txt-name'] || 'ninten2.ir.txt';
+const INTRO_TXT_CONTENT = params['intro-txt'] || process.env.INTRO_TXT_CONTENT || [
+    '============================================',
+    '             ninten2.ir',
+    '============================================',
+    '',
+    'مرجع دانلود بازی های نینتندو سوییچ با لینک مستقیم',
+    'جدیدترین بازی ها، آپدیت و تمام DLC ها به صورت رایگان.',
+    '',
+    '🌐 Website : https://ninten2.ir',
+    '📢 Telegram : https://t.me/ninten2blog',
+    '',
+    'اگر این فایل مفید بود، ما را به دوستانتان معرفی کنید.',
+    '============================================',
+    '',
+].join('\n');
 const GAME_ID = params['game-id'] ? parseInt(params['game-id'], 10) : null;
 const LIMIT_GAMES = Math.max(0, parseInt(params['limit-games'] || '0', 10) || 0);
 const GAME_IDS = String(params['game-ids'] || '')
@@ -520,6 +547,321 @@ function dedupeTree(tree) {
     return { ...tree, files, duplicates };
 }
 
+// ------------------------------------------------- repack (sync_games style)
+function fmtSize(bytes) {
+    if (!bytes) return '0 MB';
+    if (bytes >= 1073741824) return `${(bytes / 1073741824).toFixed(2)} GB`;
+    return `${(bytes / 1048576).toFixed(2)} MB`;
+}
+
+function sanitizeFilename(name) {
+    return String(name || 'archive')
+        .replace(/[<>:"/\\|?*\x00-\x1F]/g, '_')
+        .replace(/^\.+/, '')
+        .replace(/\.+$/, '')
+        .trim() || 'archive';
+}
+
+function commandExists(cmd) {
+    try { execSync(`which ${cmd}`, { stdio: 'ignore' }); return true; } catch (e) { return false; }
+}
+
+function detectArchiveType(filePath) {
+    let fd;
+    try {
+        fd = fs.openSync(filePath, 'r');
+        const buf = Buffer.alloc(16);
+        const n = fs.readSync(fd, buf, 0, 16, 0);
+        const b = buf.subarray(0, n);
+        if (b.length >= 7 && b[0] === 0x52 && b[1] === 0x61 && b[2] === 0x72 && b[3] === 0x21) return 'RAR';
+        if (b.length >= 6 && b[0] === 0x37 && b[1] === 0x7A && b[2] === 0xBC && b[3] === 0xAF && b[4] === 0x27 && b[5] === 0x1C) return '7Z';
+        if (b.length >= 4 && b[0] === 0x50 && b[1] === 0x4B && (b[2] === 0x03 || b[2] === 0x05 || b[2] === 0x07) && (b[3] === 0x04 || b[3] === 0x06 || b[3] === 0x08)) return 'ZIP';
+    } catch (e) { /* unreadable -> treat as plain file */ }
+    finally { if (fd !== undefined) { try { fs.closeSync(fd); } catch (e) { /* ignore */ } } }
+    return null;
+}
+
+/** Extract a (possibly multi-volume, possibly encrypted) archive into outDir. */
+function extractArchiveToDir(archivePath, outDir, password) {
+    const errors = [];
+    const isZip = /\.(zip|z\d{2})$/i.test(archivePath);
+    const has7z = commandExists('7z') || commandExists('7za');
+    const hasUnrar = commandExists('unrar');
+    const hasRar = commandExists('rar');
+    const hasUnzip = commandExists('unzip');
+    const sevenZ = commandExists('7z') ? '7z' : '7za';
+
+    const attempt = (cmd) => {
+        try {
+            fs.rmSync(outDir, { recursive: true, force: true });
+            fs.mkdirSync(outDir, { recursive: true });
+            execSync(cmd, { stdio: 'pipe' });
+            return true;
+        } catch (e) {
+            errors.push(`${cmd.split(' ')[0]}: ${String(e.message).split('\n')[0].slice(0, 160)}`);
+            return false;
+        }
+    };
+
+    if (password) {
+        if (has7z && attempt(`${sevenZ} x -y -p"${password}" -o"${outDir}" "${archivePath}"`)) return;
+        if (hasUnrar && attempt(`unrar x -o+ -y -p"${password}" "${archivePath}" "${outDir}/"`)) return;
+        if (hasRar && attempt(`rar x -o+ -y -p"${password}" "${archivePath}" "${outDir}/"`)) return;
+        if (isZip && hasUnzip && attempt(`unzip -o -P "${password}" "${archivePath}" -d "${outDir}"`)) return;
+    }
+    if (has7z && attempt(`${sevenZ} x -y -o"${outDir}" "${archivePath}"`)) return;
+    if (isZip && hasUnzip && attempt(`unzip -o "${archivePath}" -d "${outDir}"`)) return;
+    if (hasUnrar && attempt(`unrar x -o+ -y "${archivePath}" "${outDir}/"`)) return;
+    if (hasRar && attempt(`rar x -o+ -y "${archivePath}" "${outDir}/"`)) return;
+    throw new Error(`All extractors failed for "${path.basename(archivePath)}": ${errors.join(' | ')}`);
+}
+
+function getDirSize(dirPath) {
+    let total = 0;
+    const walk = (dir) => {
+        for (const entry of fs.readdirSync(dir)) {
+            const fp = path.join(dir, entry);
+            const st = fs.statSync(fp);
+            if (st.isDirectory()) walk(fp);
+            else total += st.size;
+        }
+    };
+    walk(dirPath);
+    return total;
+}
+
+function verifyArchiveParts(parts, password = ZIP_PASSWORD) {
+    if (!parts || !parts.length) throw new Error('No archive parts generated to verify.');
+    const first = parts[0];
+    const has7z = commandExists('7z') || commandExists('7za');
+    const sevenZ = commandExists('7z') ? '7z' : '7za';
+    const passArg = password ? `-p"${password}"` : '';
+    try {
+        if (first.format === 'RAR') {
+            execSync(`rar t ${passArg} -y "${first.path}"`, { stdio: 'ignore' });
+        } else if (has7z) {
+            execSync(`${sevenZ} t ${passArg} -y "${first.path}"`, { stdio: 'ignore' });
+        }
+    } catch (e) {
+        throw new Error(`${first.format} integrity check failed: ${String(e.message).split('\n')[0]}`);
+    }
+}
+
+/** Same packaging pipeline as sync_games.cjs createProtectedParts(). */
+function createProtectedParts(sourcePath, destDir, baseName, password = ZIP_PASSWORD, splitSizeMb = PART_SIZE_MB) {
+    if (!fs.existsSync(sourcePath)) throw new Error(`Source not found: ${sourcePath}`);
+    const st = fs.statSync(sourcePath);
+    const isDirSource = st.isDirectory();
+    const totalSize = isDirSource ? getDirSize(sourcePath) : st.size;
+    const splitSizeBytes = splitSizeMb * 1024 * 1024;
+    const cleanBase = sanitizeFilename(baseName.replace(/\.(rar|zip|7z|nsp|xci)$/i, ''));
+    const hasRar = commandExists('rar');
+    const has7z = commandExists('7z') || commandExists('7za');
+    const hasZip = commandExists('zip');
+    const sevenZ = commandExists('7z') ? '7z' : '7za';
+    const parts = [];
+
+    for (const ef of fs.readdirSync(destDir).filter(f => f.startsWith(`${cleanBase}.`))) {
+        try { fs.unlinkSync(path.join(destDir, ef)); } catch (e) { /* ignore */ }
+    }
+
+    if (totalSize > splitSizeBytes && (hasRar || has7z || hasZip)) {
+        log(`      📦 ${fmtSize(totalSize)} > ${splitSizeMb}MB -> splitting into ${splitSizeMb}MB parts...`);
+        let splitDone = false;
+        if (hasRar) {
+            try {
+                const outBase = path.join(destDir, `${cleanBase}.rar`);
+                const passArg = password ? `-p"${password}"` : '-p-';
+                execSync(`rar a -v${splitSizeMb}m -m0 -rr3p ${passArg} -ep1 -y "${outBase}" "${sourcePath}"`, { stdio: 'ignore' });
+                const made = fs.readdirSync(destDir)
+                    .filter(f => f.startsWith(`${cleanBase}.part`) && f.endsWith('.rar'))
+                    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+                if (made.length) {
+                    made.forEach((name, idx) => parts.push({
+                        path: path.join(destDir, name), name, partNumber: idx + 1,
+                        totalParts: made.length, size: fs.statSync(path.join(destDir, name)).size, format: 'RAR',
+                    }));
+                    splitDone = true;
+                } else if (fs.existsSync(outBase)) {
+                    parts.push({
+                        path: outBase, name: path.basename(outBase), partNumber: 1, totalParts: 1,
+                        size: fs.statSync(outBase).size, format: 'RAR',
+                    });
+                    splitDone = true;
+                }
+            } catch (e) {
+                log(`      ⚠️ RAR split failed (${e.message}); trying 7z...`);
+                for (const ff of fs.readdirSync(destDir).filter(f => f.startsWith(`${cleanBase}.`) && f.endsWith('.rar'))) {
+                    try { fs.unlinkSync(path.join(destDir, ff)); } catch (e2) { /* ignore */ }
+                }
+            }
+        }
+        if (!splitDone && has7z) {
+            const outBase = path.join(destDir, `${cleanBase}.7z`);
+            const passArg = password ? `-p"${password}"` : '';
+            const srcArg = isDirSource ? '.' : `"${sourcePath}"`;
+            execSync(`${sevenZ} a -v${splitSizeMb}m -mx=0 -mmt=on ${passArg} "${outBase}" ${srcArg}`.trim(), {
+                stdio: 'ignore', cwd: isDirSource ? sourcePath : undefined,
+            });
+            const made = fs.readdirSync(destDir)
+                .filter(f => f.startsWith(`${cleanBase}.7z.`))
+                .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+            made.forEach((name, idx) => parts.push({
+                path: path.join(destDir, name), name, partNumber: idx + 1,
+                totalParts: made.length, size: fs.statSync(path.join(destDir, name)).size, format: '7Z',
+            }));
+        }
+    } else {
+        if (hasRar) {
+            const outRar = path.join(destDir, `${cleanBase}.rar`);
+            const passArg = password ? `-p"${password}"` : '-p-';
+            execSync(`rar a -m0 -rr3p ${passArg} -ep1 -idq "${outRar}" "${sourcePath}"`, { stdio: 'ignore' });
+            parts.push({
+                path: outRar, name: path.basename(outRar), partNumber: 1, totalParts: 1,
+                size: fs.statSync(outRar).size, format: 'RAR',
+            });
+        } else if (has7z) {
+            const outZip = path.join(destDir, `${cleanBase}.zip`);
+            const passArg = password ? `-p"${password}"` : '';
+            const srcArg = isDirSource ? '.' : `"${sourcePath}"`;
+            execSync(`${sevenZ} a -tzip -mx=0 -mmt=on ${passArg} "${outZip}" ${srcArg}`.trim(), {
+                stdio: 'ignore', cwd: isDirSource ? sourcePath : undefined,
+            });
+            parts.push({
+                path: outZip, name: path.basename(outZip), partNumber: 1, totalParts: 1,
+                size: fs.statSync(outZip).size, format: 'ZIP',
+            });
+        } else if (hasZip) {
+            const outZip = path.join(destDir, `${cleanBase}.zip`);
+            const passArg = password ? `-P "${password}"` : '';
+            const cmd = isDirSource
+                ? `cd "${sourcePath}" && zip -r -q -0 ${passArg} "${outZip}" .`
+                : `cd "${path.dirname(sourcePath)}" && zip -q -0 ${passArg} "${outZip}" "${path.basename(sourcePath)}"`;
+            execSync(cmd, { stdio: 'ignore' });
+            parts.push({
+                path: outZip, name: path.basename(outZip), partNumber: 1, totalParts: 1,
+                size: fs.statSync(outZip).size, format: 'ZIP',
+            });
+        } else {
+            throw new Error('No archive tool available (rar / 7z / zip) to repack files.');
+        }
+    }
+
+    try {
+        verifyArchiveParts(parts, password);
+    } catch (e) {
+        for (const p of parts) { try { fs.rmSync(p.path, { force: true }); } catch (e2) { /* ignore */ } }
+        throw e;
+    }
+    return parts;
+}
+
+/** Group old cloud files into archives/series so multi-part RARs are handled together. */
+function buildRepackPackages(files) {
+    const groups = new Map();
+    for (const f of files) {
+        const dir = path.posix.dirname(f.rel);
+        const key = `${fileTypeFromRel(f.rel)}|${dir}|${seriesKey(f)}`;
+        if (!groups.has(key)) groups.set(key, { key, dir, files: [] });
+        groups.get(key).files.push(f);
+    }
+    const packages = [];
+    for (const g of groups.values()) {
+        g.files.sort((a, b) => partFromName(a.name) - partFromName(b.name) || a.name.localeCompare(b.name, undefined, { numeric: true }));
+        const first = g.files[0];
+        const baseName = sanitizeFilename(seriesKey(first) || first.name.replace(/\.[a-z0-9]+$/i, ''));
+        packages.push({
+            key: g.key,
+            dir: g.dir,
+            files: g.files,
+            baseName,
+            label: `${g.dir === '.' ? '' : g.dir + '/'}${baseName} (${g.files.length} part${g.files.length > 1 ? 's' : ''})`,
+        });
+    }
+    packages.sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true }));
+    return packages;
+}
+
+/** Download all parts, extract, add the intro TXT, re-pack, upload + verify. */
+async function repackPackageToCloud(pkg, ctx) {
+    const { tempDir, newFolderId, folderCache } = ctx;
+    const pkgDir = path.join(tempDir, `pkg_${sanitizeFilename(pkg.key).slice(0, 60)}_${Date.now()}`);
+    const extractedDir = path.join(pkgDir, 'extracted');
+    const stagedDir = path.join(pkgDir, 'staged');
+    const partsDir = path.join(pkgDir, 'parts');
+    fs.mkdirSync(pkgDir, { recursive: true });
+    fs.mkdirSync(partsDir, { recursive: true });
+
+    const downloaded = [];
+    for (const f of pkg.files) {
+        const localName = sanitizeFilename(f.name).replace(/[^a-zA-Z0-9._-]/g, '_');
+        const localPath = path.join(pkgDir, localName);
+        const downloadUrl = f.download_url || `https://${HAMRAHI_HOST}/o/${f.obj_hash}/`;
+        log(`      ⬇️ Downloading ${f.name} (${fmtSize(f.size)})...`);
+        const got = await downloadWithRetries(downloadUrl, localPath, f.size);
+        if (f.size > 0 && got !== f.size) throw new Error(`Downloaded size ${got} != ${f.size} for ${f.name}`);
+        downloaded.push({ remote: f, localPath });
+    }
+
+    // Pick a real archive header (multi-volume sets often start with .r00/.z01).
+    const archiveCandidates = downloaded
+        .map(d => ({ d, type: detectArchiveType(d.localPath) }))
+        .filter(x => x.type);
+    const preferred = archiveCandidates.find(x => /\.(rar|zip|z\d{2}|7z(\.\d+)?)$/i.test(x.d.localPath)) || archiveCandidates[0];
+    const firstLocal = preferred ? preferred.d.localPath : downloaded[0].localPath;
+    const archiveType = preferred ? preferred.type : null;
+    let payloadPath;
+    if (archiveType) {
+        log(`      📦 Extracting ${archiveType} archive (${pkg.files.length} part(s))...`);
+        extractArchiveToDir(firstLocal, extractedDir, ZIP_PASSWORD);
+        // Flatten a single top-level wrapper folder so it does not nest in the new archive.
+        let finalDir = extractedDir;
+        const entries = fs.readdirSync(finalDir, { withFileTypes: true });
+        if (entries.filter(e => e.isDirectory()).length === 1 && entries.filter(e => e.isFile()).length === 0) {
+            finalDir = path.join(finalDir, entries.find(e => e.isDirectory()).name);
+        }
+        payloadPath = finalDir;
+    } else {
+        log('      📦 Source is not an archive; staging raw file(s) for repack...');
+        fs.mkdirSync(stagedDir, { recursive: true });
+        for (const d of downloaded) fs.copyFileSync(d.localPath, path.join(stagedDir, path.basename(d.localPath)));
+        payloadPath = stagedDir;
+    }
+
+    fs.writeFileSync(path.join(payloadPath, INTRO_TXT_NAME), INTRO_TXT_CONTENT, 'utf8');
+    log(`      📝 Added ${INTRO_TXT_NAME}`);
+
+    const parts = createProtectedParts(payloadPath, partsDir, pkg.baseName, ZIP_PASSWORD, PART_SIZE_MB);
+    log(`      🔒 Repacked into ${parts.length} part(s): ${parts.map(p => fmtSize(p.size)).join(', ')}`);
+
+    const parentId = await ensureFolderChain(newFolderId, pkg.dir === '.' ? '' : pkg.dir, folderCache);
+    const uploaded = [];
+    for (const part of parts) {
+        const newName = targetNameFor(part.name);
+        log(`      ⬆️ Uploading ${newName} (${fmtSize(part.size)})...`);
+        const up = await uploadFileToHamrahi(await getToken(), part.path, parentId, newName, REFRESH_TOKEN, UPLOAD_CONCURRENCY);
+        const publicUrl = up.public_url;
+        log(`      🔍 Verifying new link: ${publicUrl}`);
+        const check = await verifyPublicLink(publicUrl);
+        log(`      ✅ New link OK (HTTP ${check.status}, size ${check.totalSize || part.size})`);
+        const src = downloaded[Math.min(uploaded.length, downloaded.length - 1)].remote;
+        uploaded.push({
+            rel: src.rel,
+            oldObjId: src.id,
+            newFileName: newName,
+            newUrl: publicUrl,
+            size: part.size,
+            partNumber: part.partNumber,
+            totalParts: part.totalParts,
+            format: part.format,
+            reused: false,
+        });
+    }
+
+    if (!KEEP_TEMP) fs.rmSync(pkgDir, { recursive: true, force: true });
+    return uploaded;
+}
+
 function mapRowsToCloud(game, oldFiles, newFiles, brokenFileIds) {
     const oldIdx = buildFileIndex(oldFiles);
     const newIdx = buildFileIndex(newFiles);
@@ -944,16 +1286,37 @@ async function processGame(gameId, catalog, cloud) {
     // Ensure subfolder cache for the new folder.
     const folderCache = new Map([['', newFolderId]]);
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `ninten2-fix-${game.id}-`));
-    const results = new Map(); // rel -> { rel, oldFile, newObjId, newUrl, size, reused }
+    const results = new Map(); // rel -> { rel, newFileName, newObjId, newUrl, size, reused }
     const failures = [];
+    const repackPackages = [];
 
     let filesToProcess = oldTree.files;
+    if (LIMIT_FILES > 0 && REPACK) {
+        throw new Error('--limit-files is not supported together with --repack.');
+    }
     if (LIMIT_FILES > 0) filesToProcess = filesToProcess.slice(0, LIMIT_FILES);
     const skippedByLimit = oldTree.files.length - filesToProcess.length;
 
-    for (let i = 0; i < filesToProcess.length; i++) {
-        const oldFile = filesToProcess[i];
-        log(`   [${i + 1}/${filesToProcess.length}] ${oldFile.rel} (${summarizeBytes(oldFile.size)})`);
+    // In repack mode a "unit" is a whole archive series (all its parts together).
+    const units = REPACK
+        ? buildRepackPackages(filesToProcess)
+        : filesToProcess.map(f => ({ key: f.rel, files: [f], label: f.rel }));
+
+    for (let i = 0; i < units.length; i++) {
+        const unit = units[i];
+        log(`   [${i + 1}/${units.length}] ${unit.label}`);
+        if (REPACK) {
+            try {
+                const uploaded = await repackPackageToCloud(unit, { tempDir, newFolderId, folderCache });
+                repackPackages.push({ unit, uploaded });
+                for (const u of uploaded) results.set(u.rel, u);
+            } catch (err) {
+                log(`      ❌ Failed: ${err.message}`);
+                failures.push(`${unit.label}: ${err.message}`);
+            }
+            continue;
+        }
+        const oldFile = unit.files[0];
         try {
             if (oldFile.upload_status && oldFile.upload_status !== 'COMPLETE') {
                 throw new Error(`remote upload_status is ${oldFile.upload_status}`);
@@ -1038,26 +1401,58 @@ async function processGame(gameId, catalog, cloud) {
     }
 
     // Build full files array for the existing sync-files endpoint.
-    const filesPayload = game.files.map(row => {
-        const rel = mapping.rowRel.get(row.id);
-        const res = results.get(rel);
-        if (!res) throw new Error(`Missing result for row #${row.id} (${rel})`);
-        return {
-            file_type: row.file_type || 'base_game',
-            title: row.title,
-            file_name: res.newFileName || targetNameFor(path.posix.basename(rel)),
-            version: row.version || 'v1.0.0',
-            file_size: row.file_size || '1.0 GB',
-            file_format: fileFormatFromName(row.file_name || rel),
-            part_number: parseInt(row.part_number || 1, 10) || 1,
-            total_parts: parseInt(row.total_parts || 1, 10) || 1,
-            password: 'ninten2.ir',
-            server_name: 'سرور اختصاصی مستقیم  (نیم‌بها)',
-            download_url: res.newUrl,
-        };
-    });
+    let filesPayload;
+    if (REPACK) {
+        filesPayload = [];
+        const relToPackage = new Map();
+        for (const rp of repackPackages) for (const f of rp.unit.files) relToPackage.set(f.rel, rp);
+        const emitted = new Set();
+        for (const row of game.files) {
+            const rel = mapping.rowRel.get(row.id);
+            const rp = relToPackage.get(rel);
+            if (!rp) throw new Error(`No repack result for row #${row.id} (${rel})`);
+            if (emitted.has(rp)) continue; // all parts of a series are emitted at once
+            emitted.add(rp);
+            for (const u of rp.uploaded) {
+                filesPayload.push({
+                    file_type: row.file_type || 'base_game',
+                    title: row.title,
+                    file_name: u.newFileName,
+                    version: row.version || 'v1.0.0',
+                    file_size: fmtSize(u.size),
+                    file_format: u.format,
+                    part_number: u.partNumber,
+                    total_parts: u.totalParts,
+                    password: ZIP_PASSWORD,
+                    server_name: row.server_name || 'سرور اختصاصی مستقیم  (نیم\u200bبها)',
+                    download_url: u.newUrl,
+                });
+            }
+        }
+        log(`   📦 Repack payload: ${filesPayload.length} file(s) across ${repackPackages.length} archive(s).`);
+    } else {
+        filesPayload = game.files.map(row => {
+            const rel = mapping.rowRel.get(row.id);
+            const res = results.get(rel);
+            if (!res) throw new Error(`Missing result for row #${row.id} (${rel})`);
+            return {
+                file_type: row.file_type || 'base_game',
+                title: row.title,
+                file_name: res.newFileName || targetNameFor(path.posix.basename(rel)),
+                version: row.version || 'v1.0.0',
+                file_size: row.file_size || '1.0 GB',
+                file_format: fileFormatFromName(row.file_name || rel),
+                part_number: parseInt(row.part_number || 1, 10) || 1,
+                total_parts: parseInt(row.total_parts || 1, 10) || 1,
+                password: 'ninten2.ir',
+                server_name: 'سرور اختصاصی مستقیم  (نیم‌بها)',
+                download_url: res.newUrl,
+            };
+        });
+    }
 
-    const changed = filesPayload.some((f, idx) => f.download_url !== game.files[idx].download_url);
+    const changed = filesPayload.length !== game.files.length
+        || filesPayload.some((f, idx) => !game.files[idx] || f.download_url !== game.files[idx].download_url);
     let syncResult = null;
     if (changed) {
         log(`   🚀 Updating site links via existing sync-files API (${filesPayload.length} file(s))...`);
@@ -1107,6 +1502,9 @@ async function processGame(gameId, catalog, cloud) {
         game_id: game.id,
         title: game.title,
         dry_run: false,
+        repack: REPACK,
+        repack_packages: repackPackages.length,
+        intro_txt: REPACK ? { name: INTRO_TXT_NAME, password: ZIP_PASSWORD, part_size_mb: PART_SIZE_MB } : null,
         old_folders: oldFolderResults,
         new_folder: { name: newFolderName, id: newFolderId },
         files_total: oldTree.files.length,
