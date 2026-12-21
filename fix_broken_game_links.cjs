@@ -31,7 +31,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const { execSync } = require('child_process');
+const { execSync, spawnSync } = require('child_process');
 
 const {
     request,
@@ -71,6 +71,10 @@ const SKIP_DELETE = boolParam('skip-delete', false);
 const KEEP_TEMP = boolParam('keep-temp', false);
 const LIMIT_FILES = Math.max(0, parseInt(params['limit-files'] || '0', 10) || 0);
 const UPLOAD_CONCURRENCY = Math.max(1, Math.min(parseInt(params['upload-concurrency'] || '4', 10) || 4, 16));
+// Multi-connection download accelerator (aria2 is installed in the workflow, same as sync_games.yml).
+const DOWNLOAD_CONNECTIONS = Math.max(1, Math.min(parseInt(params['download-connections'] || process.env.DOWNLOAD_CONNECTIONS || '16', 10) || 16, 32));
+const DELETE_RETRIES = Math.max(1, Math.min(parseInt(params['delete-retries'] || '4', 10) || 4, 10));
+const STRICT_DELETE = boolParam('strict-delete', false);
 // One extra character added to the start of every uploaded filename (keeps .partNN.rar intact).
 const TARGET_NAME_PREFIX = params['name-prefix'] !== undefined ? String(params['name-prefix']) : 'x';
 // Repack mode: extract the downloaded archive(s), drop in an intro TXT for
@@ -1015,13 +1019,60 @@ function downloadOnce(urlStr, partPath, token, redirectsLeft = 8) {
     });
 }
 
-async function downloadWithRetries(urlStr, destPath, expectedSize, tries = 3) {
+function hasAria2() {
+    try { execSync('which aria2c', { stdio: 'ignore' }); return true; } catch (e) { return false; }
+}
+
+/** Multi-connection resumable download via aria2c (same accelerator as sync_games.yml). */
+function downloadViaAria2(urlStr, partPath, token, connections = DOWNLOAD_CONNECTIONS) {
+    const u = new URL(urlStr);
+    const sameHost = u.hostname === HAMRAHI_HOST || u.hostname.endsWith('.eshterak.cloud') || u.hostname === 'eshterak.cloud' || u.hostname === 'abrehamrahi.ir';
+    const args = [
+        '-c',                                   // resume from .part
+        `-x ${connections}`,
+        `-s ${connections}`,
+        '-k 1M',
+        '--min-split-size=1M',
+        `--max-connection-per-server=${connections}`,
+        '--connect-timeout=30',
+        '--timeout=60',
+        '--max-tries=1',                        // outer loop handles retries
+        '--retry-wait=2',
+        '--file-allocation=none',
+        '--check-certificate=false',
+        '--auto-file-renaming=false',
+        '--allow-overwrite=true',
+        '--console-log-level=warn',
+        `--user-agent=${UA}`,
+        `--header=Accept: */*`,
+        `--dir=${path.dirname(partPath)}`,
+        `--out=${path.basename(partPath)}`,
+    ];
+    if (sameHost && token) args.push(`--header=Authorization: Bearer ${token}`);
+    args.push(urlStr);
+
+    const res = spawnSync('aria2c', args, { stdio: 'inherit' });
+    if (res.error) throw res.error;
+    if (res.status !== 0) {
+        const size = fs.existsSync(partPath) ? fs.statSync(partPath).size : 0;
+        throw new Error(`aria2c exited with code ${res.status} (partial ${fmtSize(size)})`);
+    }
+    return fs.existsSync(partPath) ? fs.statSync(partPath).size : 0;
+}
+
+async function downloadWithRetries(urlStr, destPath, expectedSize, tries = 6) {
     const part = `${destPath}.part`;
+    const useAria2 = hasAria2();
     let lastErr;
     for (let attempt = 1; attempt <= tries; attempt++) {
         try {
             const token = await getToken();
-            await downloadOnce(urlStr, part, token);
+            if (useAria2) {
+                log(`      ⚡ Downloading via aria2 (${DOWNLOAD_CONNECTIONS} connections, resume enabled)...`);
+                await downloadViaAria2(urlStr, part, token);
+            } else {
+                await downloadOnce(urlStr, part, token);
+            }
             const size = fs.existsSync(part) ? fs.statSync(part).size : 0;
             if (expectedSize > 0 && size !== expectedSize) {
                 throw new Error(`size mismatch: downloaded ${size}, expected ${expectedSize}`);
@@ -1031,7 +1082,7 @@ async function downloadWithRetries(urlStr, destPath, expectedSize, tries = 3) {
         } catch (e) {
             lastErr = e;
             log(`      ⚠️ Download attempt ${attempt}/${tries} failed: ${e.message}`);
-            if (attempt < tries) await sleep(2000 * attempt);
+            if (attempt < tries) await sleep(2000 * Math.min(attempt, 5));
         }
     }
     throw lastErr;
@@ -1246,6 +1297,42 @@ async function processGame(gameId, catalog, cloud) {
     }
     log(`   🔗 Matched ${mapping.rowRel.size}/${game.files.length} DB rows; extra cloud files: ${mapping.extraCloudFiles.length}`);
 
+    const results = new Map(); // rel -> { rel, newFileName, newObjId, newUrl, size, reused }
+    // Idempotency: if every DB row already points to a healthy file in _new,
+    // skip download/repack/upload entirely (still attempt old-folder cleanup).
+    let skippedCompleted = false;
+    if (!DRY_RUN && game.files.length > 0 && game.files.every(r => mapping.alreadyNew.has(r.id))) {
+        const urls = [...new Set(game.files.map(r => r.download_url).filter(Boolean))];
+        let healthy = urls.length > 0;
+        for (const u of urls) {
+            const p = await probeOnce(u);
+            if (!p.ok) {
+                healthy = false;
+                log(`   ⚠️ Existing _new link unhealthy: ${u} (${p.reason || p.error})`);
+                break;
+            }
+        }
+        if (healthy) {
+            skippedCompleted = true;
+            log('   ♻️ All DB rows already point to healthy _new files; skipping download/repack/upload.');
+            for (const row of game.files) {
+                const rel = mapping.rowRel.get(row.id);
+                const nf = mapping.newByRel.get(rel);
+                results.set(rel, {
+                    rel,
+                    newFileName: nf?.storedName || targetNameFor(path.posix.basename(rel)),
+                    oldObjId: mapping.oldByRel.get(rel)?.id,
+                    newObjId: nf?.id,
+                    newUrl: row.download_url,
+                    size: nf?.size || mapping.oldByRel.get(rel)?.size || 0,
+                    reused: true,
+                });
+            }
+        } else {
+            log('   ↩️ Some _new links are unhealthy; re-processing this game.');
+        }
+    }
+
     if (DRY_RUN) {
         const rows = [];
         for (const row of game.files) {
@@ -1286,7 +1373,6 @@ async function processGame(gameId, catalog, cloud) {
     // Ensure subfolder cache for the new folder.
     const folderCache = new Map([['', newFolderId]]);
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `ninten2-fix-${game.id}-`));
-    const results = new Map(); // rel -> { rel, newFileName, newObjId, newUrl, size, reused }
     const failures = [];
     const repackPackages = [];
 
@@ -1303,6 +1389,7 @@ async function processGame(gameId, catalog, cloud) {
         : filesToProcess.map(f => ({ key: f.rel, files: [f], label: f.rel }));
 
     for (let i = 0; i < units.length; i++) {
+        if (skippedCompleted) break;
         const unit = units[i];
         log(`   [${i + 1}/${units.length}] ${unit.label}`);
         if (REPACK) {
@@ -1394,9 +1481,11 @@ async function processGame(gameId, catalog, cloud) {
     }
 
     // Every old cloud file must now exist in _new and be verified.
-    for (const oldFile of oldTree.files) {
-        if (!results.has(oldFile.rel)) {
-            throw new Error(`No verified result for "${oldFile.rel}"; aborting before site update/delete.`);
+    if (!skippedCompleted) {
+        for (const oldFile of oldTree.files) {
+            if (!results.has(oldFile.rel)) {
+                throw new Error(`No verified result for "${oldFile.rel}"; aborting before site update/delete.`);
+            }
         }
     }
 
@@ -1471,22 +1560,35 @@ async function processGame(gameId, catalog, cloud) {
             oldFolderResults.push({ name: src.folder.name, id: src.folder.id, deleted: false });
         }
     } else {
+        const deleteWithRetry = async (id, label) => {
+            for (let attempt = 1; attempt <= DELETE_RETRIES; attempt++) {
+                try {
+                    const ok = await deleteObjectInHamrahi(await getToken(), id, REFRESH_TOKEN);
+                    if (ok) return true;
+                    log(`      ⚠️ Delete ${label} refused (attempt ${attempt}/${DELETE_RETRIES})`);
+                } catch (err) {
+                    log(`      ⚠️ Delete ${label} error (attempt ${attempt}/${DELETE_RETRIES}): ${err.message}`);
+                }
+                if (attempt < DELETE_RETRIES) await sleep(1500 * attempt);
+            }
+            return false;
+        };
         for (const src of sources) {
             let deleted = false;
             try {
                 log(`   🗑️ Deleting old folder "${src.folder.name}" (ID: ${src.folder.id})...`);
-                deleted = await deleteObjectInHamrahi(await getToken(), src.folder.id, REFRESH_TOKEN);
+                deleted = await deleteWithRetry(src.folder.id, `folder ${src.folder.id}`);
                 if (!deleted) {
                     // Fallback: delete children bottom-up, then the folder itself.
                     log('      ↩️ Direct folder delete failed; deleting children bottom-up...');
                     for (const f of src.tree.files) {
-                        await deleteObjectInHamrahi(await getToken(), f.id, REFRESH_TOKEN);
+                        await deleteWithRetry(f.id, `file "${f.name}"`);
                     }
                     const foldersDeepFirst = [...src.tree.folders].sort((a, b) => b.rel.split('/').length - a.rel.split('/').length);
                     for (const folder of foldersDeepFirst) {
-                        await deleteObjectInHamrahi(await getToken(), folder.id, REFRESH_TOKEN);
+                        await deleteWithRetry(folder.id, `subfolder "${folder.rel}"`);
                     }
-                    deleted = await deleteObjectInHamrahi(await getToken(), src.folder.id, REFRESH_TOKEN);
+                    deleted = await deleteWithRetry(src.folder.id, `folder ${src.folder.id}`);
                 }
                 if (!deleted) throw new Error('cloud API refused to delete the old folder');
                 log('   ✅ Old folder deleted.');
@@ -1524,7 +1626,11 @@ async function processGame(gameId, catalog, cloud) {
     log(`   📄 Report saved: ${reportPath}`);
 
     if (deleteError) {
-        throw new Error(`Files uploaded and site updated, but old folder deletion failed: ${deleteError}`);
+        // Upload + link verification + site update already succeeded; failing the
+        // whole game here would force a full re-download on the next run.
+        const msg = `Files uploaded and site updated, but old folder deletion failed: ${deleteError}`;
+        if (STRICT_DELETE) throw new Error(msg);
+        log(`   ⚠️ ${msg} (non-fatal; old folder will be retried on the next run)`);
     }
     return summary;
 }

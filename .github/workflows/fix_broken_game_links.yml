@@ -36,6 +36,11 @@ on:
         required: false
         default: '4'
         type: string
+      download_connections:
+        description: 'aria2 parallel connections per download (1-32, resume enabled)'
+        required: false
+        default: '16'
+        type: string
       repack:
         description: 'Extract downloaded archive, add ninten2.ir intro TXT, re-pack as password-protected RAR (like sync_games)'
         required: false
@@ -125,10 +130,16 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost 2>/dev/null || true
-          df -h /
+      - name: 🧹 Free Disk Space (Maximize Runner Space ~70GB+)
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
 
       - name: 📦 Install archive tools (extract + re-pack like sync_games)
         run: |
@@ -157,6 +168,7 @@ jobs:
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
           INPUT_SKIP_DELETE: ${{ inputs.skip_delete }}
           INPUT_UPLOAD_CONCURRENCY: ${{ inputs.upload_concurrency }}
+          INPUT_DOWNLOAD_CONNECTIONS: ${{ inputs.download_connections }}
           INPUT_REPACK: ${{ inputs.repack }}
           ZIP_PASSWORD: ${{ inputs.zip_password }}
           PART_SIZE_MB: ${{ inputs.part_size_mb }}
@@ -183,7 +195,7 @@ jobs:
             exit 1
           fi
           echo "Using script: $SCRIPT"
-          ARGS=(--game-id "$INPUT_GAME_ID" --upload-concurrency "$INPUT_UPLOAD_CONCURRENCY")
+          ARGS=(--game-id "$INPUT_GAME_ID" --upload-concurrency "$INPUT_UPLOAD_CONCURRENCY" --download-connections "$INPUT_DOWNLOAD_CONNECTIONS")
           if [ "$INPUT_DRY_RUN" = "true" ]; then ARGS+=(--dry-run); fi
           if [ "$INPUT_SKIP_DELETE" = "true" ]; then ARGS+=(--skip-delete); fi
           if [ "$INPUT_REPACK" = "true" ]; then ARGS+=(--repack); fi
