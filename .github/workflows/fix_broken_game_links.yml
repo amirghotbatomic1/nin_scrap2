@@ -1,0 +1,172 @@
+name: 🔧 Re-upload Broken Game Links
+
+# Manual workflow. For every affected game it downloads the files from
+# AbreHamrahi through the authenticated API, uploads byte-identical copies
+# into "<GameFolder>_new", verifies the new public links, updates the site
+# through the existing /api/v1/games/queue/sync-files endpoint, and only then
+# deletes the old cloud folder.
+on:
+  workflow_dispatch:
+    inputs:
+      game_ids:
+        description: 'Comma-separated game IDs (empty = all 97 games from the manifest)'
+        required: false
+        default: ''
+        type: string
+      dry_run:
+        description: 'Preview mapping/actions only (no upload, no DB change, no delete)'
+        required: false
+        default: true
+        type: boolean
+      limit_games:
+        description: 'Process only the first N selected games (0 = all)'
+        required: false
+        default: '0'
+        type: string
+      skip_delete:
+        description: 'Keep the old cloud folder after updating the site'
+        required: false
+        default: false
+        type: boolean
+      max_parallel:
+        description: 'How many game jobs run in parallel'
+        required: false
+        default: '2'
+        type: string
+      upload_concurrency:
+        description: 'Parallel 5MB chunk uploads per file (1-16)'
+        required: false
+        default: '4'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: 🧭 Build game matrix
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.build.outputs.matrix }}
+      count: ${{ steps.build.outputs.count }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Build matrix from manifest
+        id: build
+        env:
+          INPUT_GAME_IDS: ${{ inputs.game_ids }}
+          INPUT_LIMIT_GAMES: ${{ inputs.limit_games }}
+        run: |
+          set -euo pipefail
+          SCRIPT=""
+          for candidate in \
+            "fix_broken_game_links.cjs" \
+            "scripts/youtube-downloader/fix_broken_game_links.cjs" \
+            "youtube-downloader/fix_broken_game_links.cjs"; do
+            if [ -f "$candidate" ]; then SCRIPT="$candidate"; break; fi
+          done
+          if [ -z "$SCRIPT" ]; then
+            echo "::error::fix_broken_game_links.cjs not found in the checked-out repo."
+            exit 1
+          fi
+          echo "Using script: $SCRIPT"
+          ARGS=()
+          if [ -n "$INPUT_GAME_IDS" ]; then ARGS+=(--game-ids "$INPUT_GAME_IDS"); fi
+          if [ -n "$INPUT_LIMIT_GAMES" ] && [ "$INPUT_LIMIT_GAMES" != "0" ]; then ARGS+=(--limit-games "$INPUT_LIMIT_GAMES"); fi
+          MATRIX=$(node "$SCRIPT" --matrix "${ARGS[@]}")
+          COUNT=$(node -e 'const m = JSON.parse(process.argv[1]); console.log(m.include.length)' "$MATRIX")
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+          echo "count=$COUNT" >> "$GITHUB_OUTPUT"
+          echo "Selected games: $COUNT"
+          echo "$MATRIX" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{for(const g of JSON.parse(s).include) console.log(`- #${g.game_id} ${g.game_title}`)})'
+
+  fix:
+    name: 🎮 Game #${{ matrix.game_id }}
+    needs: prepare
+    if: ${{ needs.prepare.outputs.count != '0' }}
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(inputs.max_parallel || '2') }}
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost 2>/dev/null || true
+          df -h /
+
+      - name: Verify required secrets
+        env:
+          SITE_URL: ${{ secrets.SITE_URL }}
+          SYNC_API_TOKEN: ${{ secrets.SYNC_API_TOKEN }}
+          ABREHAMRAHI_REFRESH_TOKEN: ${{ secrets.ABREHAMRAHI_REFRESH_TOKEN }}
+        run: |
+          for name in SITE_URL SYNC_API_TOKEN ABREHAMRAHI_REFRESH_TOKEN; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Missing required secret: $name"
+              exit 1
+            fi
+          done
+
+      - name: Fix game links
+        env:
+          SITE_URL: ${{ secrets.SITE_URL }}
+          SYNC_API_TOKEN: ${{ secrets.SYNC_API_TOKEN }}
+          ABREHAMRAHI_REFRESH_TOKEN: ${{ secrets.ABREHAMRAHI_REFRESH_TOKEN }}
+          INPUT_GAME_ID: ${{ matrix.game_id }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_SKIP_DELETE: ${{ inputs.skip_delete }}
+          INPUT_UPLOAD_CONCURRENCY: ${{ inputs.upload_concurrency }}
+        run: |
+          set -euo pipefail
+          SCRIPT=""
+          for candidate in \
+            "fix_broken_game_links.cjs" \
+            "scripts/youtube-downloader/fix_broken_game_links.cjs" \
+            "youtube-downloader/fix_broken_game_links.cjs"; do
+            if [ -f "$candidate" ]; then SCRIPT="$candidate"; break; fi
+          done
+          if [ -z "$SCRIPT" ]; then
+            echo "::error::fix_broken_game_links.cjs not found in the checked-out repo."
+            exit 1
+          fi
+          SCRIPT_DIR=$(dirname "$SCRIPT")
+          if [ ! -f "$SCRIPT_DIR/hamrahi_uploader.cjs" ]; then
+            echo "::error::hamrahi_uploader.cjs is missing next to fix_broken_game_links.cjs."
+            exit 1
+          fi
+          if [ ! -f "$SCRIPT_DIR/broken_games_2026-12-21.json" ]; then
+            echo "::error::broken_games_2026-12-21.json is missing next to fix_broken_game_links.cjs."
+            exit 1
+          fi
+          echo "Using script: $SCRIPT"
+          ARGS=(--game-id "$INPUT_GAME_ID" --upload-concurrency "$INPUT_UPLOAD_CONCURRENCY")
+          if [ "$INPUT_DRY_RUN" = "true" ]; then ARGS+=(--dry-run); fi
+          if [ "$INPUT_SKIP_DELETE" = "true" ]; then ARGS+=(--skip-delete); fi
+          node "$SCRIPT" "${ARGS[@]}"
+
+      - name: Upload run report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fix-game-${{ matrix.game_id }}
+          path: |
+            scripts/youtube-downloader/out/fix_runs/game_${{ matrix.game_id }}.json
+            out/fix_runs/game_${{ matrix.game_id }}.json
+          if-no-files-found: ignore
