@@ -47,9 +47,9 @@ on:
         default: 'ninten2.ir'
         type: string
       part_size_mb:
-        description: 'Maximum size of each re-packed RAR part in MB'
+        description: 'Maximum size of each re-packed RAR part in MB (same default as sync_games: 950)'
         required: false
-        default: '2000'
+        default: '950'
         type: string
 
 permissions:

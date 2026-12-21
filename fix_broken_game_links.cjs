@@ -77,7 +77,7 @@ const TARGET_NAME_PREFIX = params['name-prefix'] !== undefined ? String(params['
 // ninten2.ir, then re-pack as password-protected RAR parts (like sync_games.cjs).
 const REPACK = boolParam('repack', false);
 const ZIP_PASSWORD = params['zip-password'] || process.env.ZIP_PASSWORD || 'ninten2.ir';
-const PART_SIZE_MB = Math.max(50, parseInt(params['part-size-mb'] || process.env.PART_SIZE_MB || '2000', 10) || 2000);
+const PART_SIZE_MB = Math.max(50, parseInt(params['part-size-mb'] || process.env.PART_SIZE_MB || '950', 10) || 950);
 const INTRO_TXT_NAME = params['intro-txt-name'] || 'ninten2.ir.txt';
 const INTRO_TXT_CONTENT = params['intro-txt'] || process.env.INTRO_TXT_CONTENT || [
     '============================================',
