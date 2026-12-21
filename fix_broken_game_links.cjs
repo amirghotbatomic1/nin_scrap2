@@ -65,6 +65,8 @@ const SKIP_DELETE = boolParam('skip-delete', false);
 const KEEP_TEMP = boolParam('keep-temp', false);
 const LIMIT_FILES = Math.max(0, parseInt(params['limit-files'] || '0', 10) || 0);
 const UPLOAD_CONCURRENCY = Math.max(1, Math.min(parseInt(params['upload-concurrency'] || '4', 10) || 4, 16));
+// One extra character added to the start of every uploaded filename (keeps .partNN.rar intact).
+const TARGET_NAME_PREFIX = params['name-prefix'] !== undefined ? String(params['name-prefix']) : 'x';
 const GAME_ID = params['game-id'] ? parseInt(params['game-id'], 10) : null;
 const LIMIT_GAMES = Math.max(0, parseInt(params['limit-games'] || '0', 10) || 0);
 const GAME_IDS = String(params['game-ids'] || '')
@@ -767,6 +769,31 @@ function summarizeBytes(bytes) {
     return `${(bytes / 1048576).toFixed(2)} MB`;
 }
 
+function targetNameFor(originalName) {
+    return TARGET_NAME_PREFIX ? `${TARGET_NAME_PREFIX}${originalName}` : originalName;
+}
+
+/**
+ * Files in "_new" are stored with TARGET_NAME_PREFIX prepended. Convert their
+ * tree back to the original relative paths so mapping/reuse logic still matches
+ * files from the old folder.
+ */
+function logicalNewTree(tree) {
+    if (!TARGET_NAME_PREFIX) {
+        return { ...tree, files: tree.files.map(f => ({ ...f, storedName: f.name, storedRel: f.rel })) };
+    }
+    const files = [];
+    for (const f of tree.files) {
+        const base = path.posix.basename(f.rel);
+        const dir = path.posix.dirname(f.rel);
+        if (!base.startsWith(TARGET_NAME_PREFIX) || base.length <= TARGET_NAME_PREFIX.length) continue;
+        const originalBase = base.slice(TARGET_NAME_PREFIX.length);
+        const originalRel = dir === '.' ? originalBase : `${dir}/${originalBase}`;
+        files.push({ ...f, rel: originalRel, name: originalBase, storedName: f.name, storedRel: f.rel });
+    }
+    return { ...tree, files };
+}
+
 async function processGame(gameId, catalog, cloud) {
     const startedAt = new Date();
     const game = catalog.find(g => Number(g.id) === Number(gameId));
@@ -867,7 +894,7 @@ async function processGame(gameId, catalog, cloud) {
     }
 
     const rawNewTree = newFolderId ? await listTree(newFolderId) : { files: [], folders: [] };
-    const newTree = dedupeTree(rawNewTree);
+    const newTree = logicalNewTree(dedupeTree(rawNewTree));
     log(`   ☁️ Old folder files: ${oldTree.files.length} (${summarizeBytes(oldTree.files.reduce((a, f) => a + f.size, 0))})`);
     log(`   ☁️ New folder files: ${newTree.files.length}`);
 
@@ -887,18 +914,19 @@ async function processGame(gameId, catalog, cloud) {
                 file_id: row.id,
                 title: row.title,
                 rel,
+                new_name: newFile?.storedName || targetNameFor(path.posix.basename(rel)),
                 size: oldFile?.size || 0,
                 action: newFile && Number(newFile.size) === Number(oldFile?.size) ? 'reuse-existing-new' : 'download+upload',
             });
         }
         for (const f of oldTree.files) {
             if (!rows.some(r => r.rel === f.rel)) {
-                rows.push({ file_id: null, title: '(extra cloud file)', rel: f.rel, size: f.size, action: 'copy-extra' });
+                rows.push({ file_id: null, title: '(extra cloud file)', rel: f.rel, new_name: targetNameFor(path.posix.basename(f.rel)), size: f.size, action: 'copy-extra' });
             }
         }
         log('   🧪 [DRY-RUN] Planned operations:');
         for (const r of rows) {
-            log(`      - ${r.action.padEnd(20)} ${r.rel} (${summarizeBytes(r.size)})${r.file_id ? ` [file #${r.file_id}]` : ''}`);
+            log(`      - ${r.action.padEnd(20)} ${r.rel} → ${r.new_name} (${summarizeBytes(r.size)})${r.file_id ? ` [file #${r.file_id}]` : ''}`);
         }
         return {
             game_id: game.id,
@@ -931,6 +959,7 @@ async function processGame(gameId, catalog, cloud) {
                 throw new Error(`remote upload_status is ${oldFile.upload_status}`);
             }
             const existingNew = mapping.newByRel.get(oldFile.rel);
+            const newFileName = existingNew?.storedName || targetNameFor(oldFile.name);
             let publicUrl = null;
             let newObjId = null;
             let reused = false;
@@ -956,11 +985,12 @@ async function processGame(gameId, catalog, cloud) {
                 const relDir = path.posix.dirname(oldFile.rel);
                 const parentId = await ensureFolderChain(newFolderId, relDir === '.' ? '' : relDir, folderCache);
                 log('      ⬆️ Uploading to _new...');
+                log(`      📝 Upload filename: ${newFileName}`);
                 const up = await uploadFileToHamrahi(
                     await getToken(),
                     localPath,
                     parentId,
-                    oldFile.name,
+                    newFileName,
                     REFRESH_TOKEN,
                     UPLOAD_CONCURRENCY
                 );
@@ -978,6 +1008,7 @@ async function processGame(gameId, catalog, cloud) {
             log(`      ✅ New link OK (HTTP ${check.status}, size ${check.totalSize || oldFile.size})`);
             results.set(oldFile.rel, {
                 rel: oldFile.rel,
+                newFileName,
                 oldObjId: oldFile.id,
                 newObjId,
                 newUrl: publicUrl,
@@ -1014,7 +1045,7 @@ async function processGame(gameId, catalog, cloud) {
         return {
             file_type: row.file_type || 'base_game',
             title: row.title,
-            file_name: row.file_name || path.posix.basename(rel),
+            file_name: res.newFileName || targetNameFor(path.posix.basename(rel)),
             version: row.version || 'v1.0.0',
             file_size: row.file_size || '1.0 GB',
             file_format: fileFormatFromName(row.file_name || rel),
