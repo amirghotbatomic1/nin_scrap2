@@ -28,11 +28,6 @@ on:
         required: false
         default: false
         type: boolean
-      max_parallel:
-        description: 'How many game jobs run in parallel'
-        required: false
-        default: '2'
-        type: string
       upload_concurrency:
         description: 'Parallel 5MB chunk uploads per file (1-16)'
         required: false
@@ -41,6 +36,11 @@ on:
 
 permissions:
   contents: read
+
+# Never run two workflows at the same time; games must be processed one by one.
+concurrency:
+  group: fix-broken-game-links
+  cancel-in-progress: false
 
 jobs:
   prepare:
@@ -93,7 +93,8 @@ jobs:
     if: ${{ needs.prepare.outputs.count != '0' }}
     strategy:
       fail-fast: false
-      max-parallel: ${{ fromJSON(inputs.max_parallel || '2') }}
+      # Strictly sequential: one game at a time, in manifest order.
+      max-parallel: 1
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     runs-on: ubuntu-latest
     timeout-minutes: 350
