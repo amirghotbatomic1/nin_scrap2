@@ -131,8 +131,14 @@ if (params.matrix) {
     process.exit(0);
 }
 
-if (!REFRESH_TOKEN || !SYNC_TOKEN) {
+// --check-done only needs SYNC_API_TOKEN to read the site catalog (or no token with --catalog-file).
+const CHECK_DONE = boolParam('check-done', false);
+if (!CHECK_DONE && (!REFRESH_TOKEN || !SYNC_TOKEN)) {
     console.error('❌ Missing ABREHAMRAHI_REFRESH_TOKEN or SYNC_API_TOKEN.');
+    process.exit(1);
+}
+if (CHECK_DONE && !CATALOG_FILE && !SYNC_TOKEN) {
+    console.error('❌ Missing SYNC_API_TOKEN.');
     process.exit(1);
 }
 
@@ -1649,8 +1655,44 @@ function appendStepSummary(summary) {
     fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join('\n'));
 }
 
+/** Fast pre-check: are all site download links for this game already healthy (updated)? */
+async function checkGameDone() {
+    const id = GAME_ID;
+    if (!id) throw new Error('--check-done requires --game-id');
+    const catalog = await fetchCatalog();
+    const game = catalog.find(g => Number(g.id) === Number(id));
+    if (!game || !game.files || !game.files.length) {
+        log(`🔎 Game #${id}: no files in site catalog -> not done`);
+        if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, 'already_done=false\n');
+        return;
+    }
+    const urls = [...new Set(game.files.map(f => f.download_url).filter(u => /^https?:\/\//i.test(u || '')))];
+    log(`🔎 Game #${id}: checking ${urls.length} existing site link(s)...`);
+    let bad = 0;
+    const batchSize = 8;
+    for (let i = 0; i < urls.length; i += batchSize) {
+        const batch = urls.slice(i, i + batchSize);
+        const results = await Promise.all(batch.map(u => probeOnce(u, 6, 20000)));
+        for (let j = 0; j < batch.length; j++) {
+            if (!results[j].ok) {
+                bad++;
+                log(`   ❌ Broken: ${batch[j]} (${results[j].reason || results[j].error || 'unknown'})`);
+            }
+        }
+    }
+    const done = bad === 0 && urls.length > 0;
+    log(done
+        ? `✅ Game #${id}: all ${urls.length} link(s) healthy -> already updated, skipping.`
+        : `⏳ Game #${id}: ${bad}/${urls.length} link(s) broken -> needs fixing.`);
+    if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, `already_done=${done ? 'true' : 'false'}\n`);
+}
+
 // -------------------------------------------------------------------- main
 async function main() {
+    if (boolParam('check-done', false)) {
+        await checkGameDone();
+        return;
+    }
     const selected = loadManifest();
     if (!selected.length) {
         log('No matching games in manifest.');

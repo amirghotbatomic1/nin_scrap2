@@ -130,7 +130,29 @@ jobs:
         with:
           node-version: '20'
 
+      - name: 🔎 Check if game links are already updated
+        id: check_done
+        env:
+          SITE_URL: ${{ secrets.SITE_URL }}
+          SYNC_API_TOKEN: ${{ secrets.SYNC_API_TOKEN }}
+          INPUT_GAME_ID: ${{ matrix.game_id }}
+        run: |
+          set -euo pipefail
+          SCRIPT=""
+          for candidate in \
+            "fix_broken_game_links.cjs" \
+            "scripts/youtube-downloader/fix_broken_game_links.cjs" \
+            "youtube-downloader/fix_broken_game_links.cjs"; do
+            if [ -f "$candidate" ]; then SCRIPT="$candidate"; break; fi
+          done
+          if [ -z "$SCRIPT" ]; then
+            echo "::error::fix_broken_game_links.cjs not found in the checked-out repo."
+            exit 1
+          fi
+          node "$SCRIPT" --check-done --game-id "$INPUT_GAME_ID"
+
       - name: 🧹 Free Disk Space (Maximize Runner Space ~70GB+)
+        if: steps.check_done.outputs.already_done != 'true'
         uses: jlumbroso/free-disk-space@main
         with:
           tool-cache: true
@@ -142,11 +164,13 @@ jobs:
           swap-storage: true
 
       - name: 📦 Install archive tools (extract + re-pack like sync_games)
+        if: steps.check_done.outputs.already_done != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y aria2 rar unrar p7zip-full zip unzip
 
       - name: Verify required secrets
+        if: steps.check_done.outputs.already_done != 'true'
         env:
           SITE_URL: ${{ secrets.SITE_URL }}
           SYNC_API_TOKEN: ${{ secrets.SYNC_API_TOKEN }}
@@ -160,6 +184,7 @@ jobs:
           done
 
       - name: Fix game links
+        if: steps.check_done.outputs.already_done != 'true'
         env:
           SITE_URL: ${{ secrets.SITE_URL }}
           SYNC_API_TOKEN: ${{ secrets.SYNC_API_TOKEN }}
