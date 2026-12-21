@@ -3,8 +3,8 @@ name: 🔧 Re-upload Broken Game Links
 # Manual workflow. For every affected game it downloads the files from
 # AbreHamrahi through the authenticated API. With "repack" enabled (default)
 # each archive series is extracted, an ninten2.ir intro TXT is added, and the
-# content is re-packed into password-protected RAR parts using the same
-# pipeline as sync_games.yml; otherwise byte-identical copies are uploaded.
+# content is re-packed into header-encrypted (-hp) and really compressed (-m5)
+# password-protected RAR parts; otherwise byte-identical copies are uploaded.
 # New public links are verified, the site is updated through the existing
 # /api/v1/games/queue/sync-files endpoint, and only then is the old cloud
 # folder deleted.
@@ -55,6 +55,11 @@ on:
         description: 'Maximum size of each re-packed RAR part in MB (same default as sync_games: 950)'
         required: false
         default: '950'
+        type: string
+      compress_level:
+        description: 'Real compression level for re-packed archives (0-9, default 5 = RAR -m5 best)'
+        required: false
+        default: '5'
         type: string
 
 permissions:
@@ -197,6 +202,7 @@ jobs:
           INPUT_REPACK: ${{ inputs.repack }}
           ZIP_PASSWORD: ${{ inputs.zip_password }}
           PART_SIZE_MB: ${{ inputs.part_size_mb }}
+          COMPRESS_LEVEL: ${{ inputs.compress_level }}
         run: |
           set -euo pipefail
           SCRIPT=""

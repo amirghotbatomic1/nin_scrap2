@@ -10,8 +10,9 @@
  *      (public old links are blocked with 403 "file is unsafe").
  *   3. By default: upload byte-for-byte copies into "<folder>_new" preserving subfolders.
  *      With --repack: download all parts of a series, extract the archive, add an
- *      ninten2.ir intro TXT, then re-pack into password-protected RAR parts
- *      (same packaging pipeline as sync_games.cjs) and upload those instead.
+ *      ninten2.ir intro TXT, then re-pack into header-encrypted (-hp), really
+ *      compressed (-m5, configurable via --compress-level) password-protected
+ *      RAR parts and upload those instead.
  *   4. Create + verify a new public link for every file (1-byte Range GET, expect 206).
  *   5. Send the full files array to the existing POST /api/v1/games/queue/sync-files.
  *   6. Only after upload + link verification + site update succeed, delete the old folder.
@@ -82,6 +83,8 @@ const TARGET_NAME_PREFIX = params['name-prefix'] !== undefined ? String(params['
 const REPACK = boolParam('repack', false);
 const ZIP_PASSWORD = params['zip-password'] || process.env.ZIP_PASSWORD || 'ninten2.ir';
 const PART_SIZE_MB = Math.max(50, parseInt(params['part-size-mb'] || process.env.PART_SIZE_MB || '950', 10) || 950);
+// Real compression level: RAR 0-5 (5 = best), 7z 0-9 (mapped to 5), zip 0-9 (mapped to 6).
+const COMPRESS_LEVEL = Math.max(0, Math.min(parseInt(params['compress-level'] || process.env.COMPRESS_LEVEL || '5', 10) || 5, 9));
 const INTRO_TXT_NAME = params['intro-txt-name'] || 'ninten2.ir.txt';
 const INTRO_TXT_CONTENT = params['intro-txt'] || process.env.INTRO_TXT_CONTENT || [
     '============================================',
@@ -669,6 +672,9 @@ function createProtectedParts(sourcePath, destDir, baseName, password = ZIP_PASS
     const has7z = commandExists('7z') || commandExists('7za');
     const hasZip = commandExists('zip');
     const sevenZ = commandExists('7z') ? '7z' : '7za';
+    const rarLevel = Math.min(5, COMPRESS_LEVEL);
+    const sevenLevel = COMPRESS_LEVEL >= 9 ? 9 : COMPRESS_LEVEL >= 7 ? 7 : COMPRESS_LEVEL >= 5 ? 5 : COMPRESS_LEVEL >= 3 ? 3 : COMPRESS_LEVEL >= 1 ? 1 : 0;
+    const zipLevel = Math.min(9, COMPRESS_LEVEL);
     const parts = [];
 
     for (const ef of fs.readdirSync(destDir).filter(f => f.startsWith(`${cleanBase}.`))) {
@@ -681,8 +687,9 @@ function createProtectedParts(sourcePath, destDir, baseName, password = ZIP_PASS
         if (hasRar) {
             try {
                 const outBase = path.join(destDir, `${cleanBase}.rar`);
-                const passArg = password ? `-p"${password}"` : '-p-';
-                execSync(`rar a -v${splitSizeMb}m -m0 -rr3p ${passArg} -ep1 -y "${outBase}" "${sourcePath}"`, { stdio: 'ignore' });
+                // -hp: encrypt headers + file names, -m<level>: real compression (not store).
+                const passArg = password ? `-hp"${password}"` : '-p-';
+                execSync(`rar a -v${splitSizeMb}m -m${rarLevel} -rr3p ${passArg} -ep1 -y "${outBase}" "${sourcePath}"`, { stdio: 'ignore' });
                 const made = fs.readdirSync(destDir)
                     .filter(f => f.startsWith(`${cleanBase}.part`) && f.endsWith('.rar'))
                     .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
@@ -708,9 +715,9 @@ function createProtectedParts(sourcePath, destDir, baseName, password = ZIP_PASS
         }
         if (!splitDone && has7z) {
             const outBase = path.join(destDir, `${cleanBase}.7z`);
-            const passArg = password ? `-p"${password}"` : '';
+            const passArg = password ? `-p"${password}" -mhe=on` : '';
             const srcArg = isDirSource ? '.' : `"${sourcePath}"`;
-            execSync(`${sevenZ} a -v${splitSizeMb}m -mx=0 -mmt=on ${passArg} "${outBase}" ${srcArg}`.trim(), {
+            execSync(`${sevenZ} a -v${splitSizeMb}m -mx=${sevenLevel} -mmt=on ${passArg} "${outBase}" ${srcArg}`.trim(), {
                 stdio: 'ignore', cwd: isDirSource ? sourcePath : undefined,
             });
             const made = fs.readdirSync(destDir)
@@ -724,8 +731,8 @@ function createProtectedParts(sourcePath, destDir, baseName, password = ZIP_PASS
     } else {
         if (hasRar) {
             const outRar = path.join(destDir, `${cleanBase}.rar`);
-            const passArg = password ? `-p"${password}"` : '-p-';
-            execSync(`rar a -m0 -rr3p ${passArg} -ep1 -idq "${outRar}" "${sourcePath}"`, { stdio: 'ignore' });
+            const passArg = password ? `-hp"${password}"` : '-p-';
+            execSync(`rar a -m${rarLevel} -rr3p ${passArg} -ep1 -idq "${outRar}" "${sourcePath}"`, { stdio: 'ignore' });
             parts.push({
                 path: outRar, name: path.basename(outRar), partNumber: 1, totalParts: 1,
                 size: fs.statSync(outRar).size, format: 'RAR',
@@ -734,7 +741,7 @@ function createProtectedParts(sourcePath, destDir, baseName, password = ZIP_PASS
             const outZip = path.join(destDir, `${cleanBase}.zip`);
             const passArg = password ? `-p"${password}"` : '';
             const srcArg = isDirSource ? '.' : `"${sourcePath}"`;
-            execSync(`${sevenZ} a -tzip -mx=0 -mmt=on ${passArg} "${outZip}" ${srcArg}`.trim(), {
+            execSync(`${sevenZ} a -tzip -mx=${sevenLevel} -mmt=on ${passArg} "${outZip}" ${srcArg}`.trim(), {
                 stdio: 'ignore', cwd: isDirSource ? sourcePath : undefined,
             });
             parts.push({
@@ -745,8 +752,8 @@ function createProtectedParts(sourcePath, destDir, baseName, password = ZIP_PASS
             const outZip = path.join(destDir, `${cleanBase}.zip`);
             const passArg = password ? `-P "${password}"` : '';
             const cmd = isDirSource
-                ? `cd "${sourcePath}" && zip -r -q -0 ${passArg} "${outZip}" .`
-                : `cd "${path.dirname(sourcePath)}" && zip -q -0 ${passArg} "${outZip}" "${path.basename(sourcePath)}"`;
+                ? `cd "${sourcePath}" && zip -r -q -${zipLevel} ${passArg} "${outZip}" .`
+                : `cd "${path.dirname(sourcePath)}" && zip -q -${zipLevel} ${passArg} "${outZip}" "${path.basename(sourcePath)}"`;
             execSync(cmd, { stdio: 'ignore' });
             parts.push({
                 path: outZip, name: path.basename(outZip), partNumber: 1, totalParts: 1,
