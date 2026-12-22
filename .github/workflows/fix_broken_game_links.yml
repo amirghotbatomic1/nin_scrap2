@@ -3,7 +3,7 @@ name: 🔧 Re-upload Broken Game Links
 # Manual workflow. For every affected game it downloads the files from
 # AbreHamrahi through the authenticated API. With "repack" enabled (default)
 # each archive series is extracted, an ninten2.ir intro TXT is added, and the
-# content is re-packed into header-encrypted (-hp) and really compressed (-m5)
+# content is re-packed into header-encrypted (-hp) and fast stored (-m0)
 # password-protected RAR parts; otherwise byte-identical copies are uploaded.
 # New public links are verified and the site is updated through the existing
 # /api/v1/games/queue/sync-files endpoint. Old cloud folders are intentionally
@@ -52,9 +52,9 @@ on:
         default: '950'
         type: string
       compress_level:
-        description: 'Real compression level for re-packed archives (0-9, default 5 = RAR -m5 best)'
+        description: 'Compression level for re-packed archives (0 = fast store, default; 1-9 = real compression, slower)'
         required: false
-        default: '5'
+        default: '0'
         type: string
 
 permissions:

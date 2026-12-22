@@ -10,9 +10,9 @@
  *      (public old links are blocked with 403 "file is unsafe").
  *   3. By default: upload byte-for-byte copies into "<folder>_new" preserving subfolders.
  *      With --repack: download all parts of a series, extract the archive, add an
- *      ninten2.ir intro TXT, then re-pack into header-encrypted (-hp), really
- *      compressed (-m5, configurable via --compress-level) password-protected
- *      RAR parts and upload those instead.
+ *      ninten2.ir intro TXT, then re-pack into header-encrypted (-hp), fast
+ *      stored (-m0 by default; raise --compress-level for real compression)
+ *      password-protected RAR parts and upload those instead.
  *   4. Create + verify a new public link for every file (1-byte Range GET, expect 206).
  *   5. Send the full files array to the existing POST /api/v1/games/queue/sync-files.
  *   6. Old folders are intentionally kept: AbreHamrahi refuses every delete
@@ -83,8 +83,10 @@ const TARGET_NAME_AFFIX = params['name-affix'] !== undefined ? String(params['na
 const REPACK = boolParam('repack', false);
 const ZIP_PASSWORD = params['zip-password'] || process.env.ZIP_PASSWORD || 'ninten2.ir';
 const PART_SIZE_MB = Math.max(50, parseInt(params['part-size-mb'] || process.env.PART_SIZE_MB || '950', 10) || 950);
-// Real compression level: RAR 0-5 (5 = best), 7z 0-9 (mapped to 5), zip 0-9 (mapped to 6).
-const COMPRESS_LEVEL = Math.max(0, Math.min(parseInt(params['compress-level'] || process.env.COMPRESS_LEVEL || '5', 10) || 5, 9));
+// Compression level: 0 = store (fast, default), 1-9 = real compression.
+// Note: parseInt('0') is falsy, so use Number.isFinite to preserve an explicit 0.
+const parsedCompressLevel = parseInt(params['compress-level'] !== undefined ? params['compress-level'] : (process.env.COMPRESS_LEVEL !== undefined ? process.env.COMPRESS_LEVEL : '0'), 10);
+const COMPRESS_LEVEL = Number.isFinite(parsedCompressLevel) ? Math.max(0, Math.min(parsedCompressLevel, 9)) : 0;
 const INTRO_TXT_NAME = params['intro-txt-name'] || 'ninten2.ir.txt';
 const INTRO_TXT_CONTENT = params['intro-txt'] || process.env.INTRO_TXT_CONTENT || [
     '============================================',
@@ -687,7 +689,7 @@ function createProtectedParts(sourcePath, destDir, baseName, password = ZIP_PASS
         if (hasRar) {
             try {
                 const outBase = path.join(destDir, `${cleanBase}.rar`);
-                // -hp: encrypt headers + file names, -m<level>: real compression (not store).
+                // -hp: encrypt headers + file names; -m0: fast store (no CPU-heavy compression).
                 const passArg = password ? `-hp"${password}"` : '-p-';
                 execSync(`rar a -v${splitSizeMb}m -m${rarLevel} -rr3p ${passArg} -ep1 -y "${outBase}" "${sourcePath}"`, { stdio: 'ignore' });
                 const made = fs.readdirSync(destDir)
