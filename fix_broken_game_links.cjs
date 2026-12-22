@@ -15,7 +15,8 @@
  *      RAR parts and upload those instead.
  *   4. Create + verify a new public link for every file (1-byte Range GET, expect 206).
  *   5. Send the full files array to the existing POST /api/v1/games/queue/sync-files.
- *   6. Only after upload + link verification + site update succeed, delete the old folder.
+ *   6. Old folders are intentionally kept: AbreHamrahi refuses every delete
+ *      request (files and folders), so no deletion is attempted.
  *
  * Safe to re-run: files already present in "_new" with the same size are reused
  * (byte-copy mode only; repack mode always rebuilds the archives).
@@ -39,7 +40,6 @@ const {
     getAccessToken,
     createPublicLink,
     uploadFileToHamrahi,
-    deleteObjectInHamrahi,
 } = require('./hamrahi_uploader.cjs');
 
 // ------------------------------------------------------------------ args
@@ -68,16 +68,16 @@ const MANIFEST_FILE = path.resolve(__dirname, params.manifest || 'broken_games_2
 const OUT_DIR = path.resolve(__dirname, params['out-dir'] || 'out/fix_runs');
 const CATALOG_FILE = params['catalog-file'] ? path.resolve(params['catalog-file']) : null;
 const DRY_RUN = boolParam('dry-run', false);
-const SKIP_DELETE = boolParam('skip-delete', false);
 const KEEP_TEMP = boolParam('keep-temp', false);
 const LIMIT_FILES = Math.max(0, parseInt(params['limit-files'] || '0', 10) || 0);
-const UPLOAD_CONCURRENCY = Math.max(1, Math.min(parseInt(params['upload-concurrency'] || '4', 10) || 4, 16));
+const UPLOAD_CONCURRENCY = Math.max(1, Math.min(parseInt(params['upload-concurrency'] || '2', 10) || 2, 16));
 // Multi-connection download accelerator (aria2 is installed in the workflow, same as sync_games.yml).
-const DOWNLOAD_CONNECTIONS = Math.max(1, Math.min(parseInt(params['download-connections'] || process.env.DOWNLOAD_CONNECTIONS || '16', 10) || 16, 32));
-const DELETE_RETRIES = Math.max(1, Math.min(parseInt(params['delete-retries'] || '4', 10) || 4, 10));
-const STRICT_DELETE = boolParam('strict-delete', false);
-// One extra character added to the start of every uploaded filename (keeps .partNN.rar intact).
-const TARGET_NAME_PREFIX = params['name-prefix'] !== undefined ? String(params['name-prefix']) : 'x';
+const DOWNLOAD_CONNECTIONS = Math.max(1, Math.min(parseInt(params['download-connections'] || process.env.DOWNLOAD_CONNECTIONS || '8', 10) || 8, 32));
+// Marker added to the end of the file NAME (before any .partNN.rar /
+// extension suffix), so the stored name differs from the original while the
+// part/format suffix stays intact:
+// Foo.part01.rar -> Foo_ninten2.part01.rar, Game.nsp -> Game_ninten2.nsp.
+const TARGET_NAME_AFFIX = params['name-affix'] !== undefined ? String(params['name-affix']) : '_ninten2';
 // Repack mode: extract the downloaded archive(s), drop in an intro TXT for
 // ninten2.ir, then re-pack as password-protected RAR parts (like sync_games.cjs).
 const REPACK = boolParam('repack', false);
@@ -1175,25 +1175,41 @@ function summarizeBytes(bytes) {
     return `${(bytes / 1048576).toFixed(2)} MB`;
 }
 
+/**
+ * Split a file name into the game/file name and its trailing ".partNN.ext"
+ * (or just ".ext") suffix. The affix is added to the name part so RAR volume
+ * detection keeps working: Foo.part01.rar -> Foox.part01.rar.
+ */
+function splitNameSuffix(name) {
+    const volume = name.match(/^(.*?)(\.part\d+\.[A-Za-z0-9]+)$/i);
+    if (volume) return { stem: volume[1], suffix: volume[2] };
+    const ext = path.extname(name);
+    if (ext) return { stem: name.slice(0, -ext.length), suffix: ext };
+    return { stem: name, suffix: '' };
+}
+
 function targetNameFor(originalName) {
-    return TARGET_NAME_PREFIX ? `${TARGET_NAME_PREFIX}${originalName}` : originalName;
+    if (!TARGET_NAME_AFFIX) return originalName;
+    const { stem, suffix } = splitNameSuffix(originalName);
+    return `${stem}${TARGET_NAME_AFFIX}${suffix}`;
 }
 
 /**
- * Files in "_new" are stored with TARGET_NAME_PREFIX prepended. Convert their
- * tree back to the original relative paths so mapping/reuse logic still matches
- * files from the old folder.
+ * Files in "_new" are stored with TARGET_NAME_AFFIX added to the name part.
+ * Convert their tree back to the original relative paths so mapping/reuse
+ * logic still matches files from the old folder.
  */
 function logicalNewTree(tree) {
-    if (!TARGET_NAME_PREFIX) {
+    if (!TARGET_NAME_AFFIX) {
         return { ...tree, files: tree.files.map(f => ({ ...f, storedName: f.name, storedRel: f.rel })) };
     }
     const files = [];
     for (const f of tree.files) {
         const base = path.posix.basename(f.rel);
         const dir = path.posix.dirname(f.rel);
-        if (!base.startsWith(TARGET_NAME_PREFIX) || base.length <= TARGET_NAME_PREFIX.length) continue;
-        const originalBase = base.slice(TARGET_NAME_PREFIX.length);
+        const { stem, suffix } = splitNameSuffix(base);
+        if (!stem.endsWith(TARGET_NAME_AFFIX) || stem.length <= TARGET_NAME_AFFIX.length) continue;
+        const originalBase = `${stem.slice(0, -TARGET_NAME_AFFIX.length)}${suffix}`;
         const originalRel = dir === '.' ? originalBase : `${dir}/${originalBase}`;
         files.push({ ...f, rel: originalRel, name: originalBase, storedName: f.name, storedRel: f.rel });
     }
@@ -1434,8 +1450,9 @@ async function processGame(gameId, catalog, cloud) {
                 reused = true;
             } else {
                 if (existingNew) {
-                    log('      🗑️ Existing _new copy has a different size; deleting it first.');
-                    await deleteObjectInHamrahi(await getToken(), existingNew.id, REFRESH_TOKEN);
+                    // AbreHamrahi refuses all deletions; complete-upload uses
+                    // force_overwrite, so just upload over the old copy instead.
+                    log('      ♻️ Existing _new copy has a different size; overwriting it via force_overwrite.');
                 }
                 const safeName = `${i}_${oldFile.name.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
                 const localPath = path.join(tempDir, safeName);
@@ -1487,17 +1504,17 @@ async function processGame(gameId, catalog, cloud) {
     if (!KEEP_TEMP) fs.rmSync(tempDir, { recursive: true, force: true });
 
     if (failures.length) {
-        throw new Error(`${failures.length} file(s) failed; old folder and site links were NOT touched:\n   - ${failures.join('\n   - ')}`);
+        throw new Error(`${failures.length} file(s) failed; site links were NOT touched:\n   - ${failures.join('\n   - ')}`);
     }
     if (skippedByLimit > 0) {
-        throw new Error(`--limit-files skipped ${skippedByLimit} file(s); refusing to update site/delete old folder with a partial game.`);
+        throw new Error(`--limit-files skipped ${skippedByLimit} file(s); refusing to update site with a partial game.`);
     }
 
     // Every old cloud file must now exist in _new and be verified.
     if (!skippedCompleted) {
         for (const oldFile of oldTree.files) {
             if (!results.has(oldFile.rel)) {
-                throw new Error(`No verified result for "${oldFile.rel}"; aborting before site update/delete.`);
+                throw new Error(`No verified result for "${oldFile.rel}"; aborting before site update.`);
             }
         }
     }
@@ -1564,54 +1581,12 @@ async function processGame(gameId, catalog, cloud) {
         log('   ℹ️ Site links already point to the new URLs; sync skipped.');
     }
 
-    // Delete the old folder(s) only after everything above succeeded.
-    const oldFolderResults = [];
-    let deleteError = null;
-    if (SKIP_DELETE) {
-        log('   ⏭️ --skip-delete is set; old folder(s) kept.');
-        for (const src of sources) {
-            oldFolderResults.push({ name: src.folder.name, id: src.folder.id, deleted: false });
-        }
-    } else {
-        const deleteWithRetry = async (id, label) => {
-            for (let attempt = 1; attempt <= DELETE_RETRIES; attempt++) {
-                try {
-                    const ok = await deleteObjectInHamrahi(await getToken(), id, REFRESH_TOKEN);
-                    if (ok) return true;
-                    log(`      ⚠️ Delete ${label} refused (attempt ${attempt}/${DELETE_RETRIES})`);
-                } catch (err) {
-                    log(`      ⚠️ Delete ${label} error (attempt ${attempt}/${DELETE_RETRIES}): ${err.message}`);
-                }
-                if (attempt < DELETE_RETRIES) await sleep(1500 * attempt);
-            }
-            return false;
-        };
-        for (const src of sources) {
-            let deleted = false;
-            try {
-                log(`   🗑️ Deleting old folder "${src.folder.name}" (ID: ${src.folder.id})...`);
-                deleted = await deleteWithRetry(src.folder.id, `folder ${src.folder.id}`);
-                if (!deleted) {
-                    // Fallback: delete children bottom-up, then the folder itself.
-                    log('      ↩️ Direct folder delete failed; deleting children bottom-up...');
-                    for (const f of src.tree.files) {
-                        await deleteWithRetry(f.id, `file "${f.name}"`);
-                    }
-                    const foldersDeepFirst = [...src.tree.folders].sort((a, b) => b.rel.split('/').length - a.rel.split('/').length);
-                    for (const folder of foldersDeepFirst) {
-                        await deleteWithRetry(folder.id, `subfolder "${folder.rel}"`);
-                    }
-                    deleted = await deleteWithRetry(src.folder.id, `folder ${src.folder.id}`);
-                }
-                if (!deleted) throw new Error('cloud API refused to delete the old folder');
-                log('   ✅ Old folder deleted.');
-            } catch (err) {
-                deleteError = deleteError ? `${deleteError}; ${err.message}` : err.message;
-                log(`   ⚠️ Old folder "${src.folder.name}" could not be deleted: ${err.message}`);
-            }
-            oldFolderResults.push({ name: src.folder.name, id: src.folder.id, deleted });
-        }
-    }
+    // AbreHamrahi never allows deleting objects (files or folders), so the old
+    // folders are intentionally kept. The site already points to the new files.
+    const oldFolderResults = sources.map(src => ({
+        name: src.folder.name, id: src.folder.id, deleted: false, kept_reason: 'cloud API does not allow deletion',
+    }));
+    log('   ⏭️ Old folder(s) kept (AbreHamrahi refuses every delete request).');
 
     const summary = {
         game_id: game.id,
@@ -1627,7 +1602,6 @@ async function processGame(gameId, catalog, cloud) {
         files_uploaded: [...results.values()].filter(r => !r.reused).length,
         rows_updated: syncResult ? filesPayload.length : 0,
         sync_changed: changed,
-        delete_error: deleteError,
         files: [...results.values()],
         started_at: startedAt.toISOString(),
         finished_at: new Date().toISOString(),
@@ -1637,14 +1611,6 @@ async function processGame(gameId, catalog, cloud) {
     const reportPath = path.join(OUT_DIR, `game_${game.id}.json`);
     fs.writeFileSync(reportPath, JSON.stringify(summary, null, 2), 'utf8');
     log(`   📄 Report saved: ${reportPath}`);
-
-    if (deleteError) {
-        // Upload + link verification + site update already succeeded; failing the
-        // whole game here would force a full re-download on the next run.
-        const msg = `Files uploaded and site updated, but old folder deletion failed: ${deleteError}`;
-        if (STRICT_DELETE) throw new Error(msg);
-        log(`   ⚠️ ${msg} (non-fatal; old folder will be retried on the next run)`);
-    }
     return summary;
 }
 
@@ -1705,7 +1671,7 @@ async function main() {
         log('No matching games in manifest.');
         return;
     }
-    log(`🚀 Broken-link fixer: ${selected.length} game(s), dry-run=${DRY_RUN}, skip-delete=${SKIP_DELETE}`);
+    log(`🚀 Broken-link fixer: ${selected.length} game(s), dry-run=${DRY_RUN} (old folders are kept; cloud deletion is disabled)`);
 
     const catalog = await fetchCatalog();
     const cloud = await prepareCloud();

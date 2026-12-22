@@ -616,7 +616,7 @@ async function deleteObjectInHamrahi(accessToken, objectId, refreshToken = null)
     if (!objectId) return false;
     let activeToken = accessToken;
 
-    let delRes = await request({
+    const sendDelete = () => request({
         hostname: HAMRAHI_HOST,
         path: `/api/v2/flat/delete-object/`,
         method: 'POST',
@@ -627,23 +627,34 @@ async function deleteObjectInHamrahi(accessToken, objectId, refreshToken = null)
         }
     }, { obj_id: objectId });
 
+    let delRes = await sendDelete();
+
     if ((delRes.status === 401 || (delRes.body && delRes.body.code === 'token_not_valid')) && refreshToken) {
         activeToken = await getAccessToken(refreshToken);
-        delRes = await request({
-            hostname: HAMRAHI_HOST,
-            path: `/api/v2/flat/delete-object/`,
-            method: 'POST',
-            headers: {
-                'Authorization': `Bearer ${activeToken}`,
-                'Content-Type': 'application/json',
-                'Accept': 'application/json'
-            }
-        }, { obj_id: objectId });
+        delRes = await sendDelete();
     }
 
     if (delRes.status === 200 || delRes.status === 204) {
         console.log(`    🗑️ Deleted existing/incomplete file from AbreHamrahi (ID: ${objectId})`);
         return true;
+    }
+    // 404/410 means the object is already gone -> nothing left to clean up.
+    if (delRes.status === 404 || delRes.status === 410) {
+        console.log(`    ℹ️ Object ${objectId} already gone (HTTP ${delRes.status}).`);
+        return true;
+    }
+
+    // Surface the real server reason: "unsafe", "shared", "protected", permission, etc.
+    const detail = typeof delRes.body === 'string'
+        ? delRes.body.replace(/\s+/g, ' ').slice(0, 300)
+        : JSON.stringify(delRes.body || {}).slice(0, 300);
+    console.warn(`    ⚠️ Delete object ${objectId} refused: HTTP ${delRes.status} ${detail}`);
+
+    // Permanent refusals will not change after a short retry; let the caller stop early.
+    const text = `${detail}`.toLowerCase();
+    if (text.includes('unsafe') || text.includes('protected') || text.includes('permission') ||
+        text.includes('forbidden') || text.includes('not allowed') || delRes.status === 403) {
+        return 'permanent';
     }
     return false;
 }

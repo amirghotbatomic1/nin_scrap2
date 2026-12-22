@@ -5,9 +5,9 @@ name: 🔧 Re-upload Broken Game Links
 # each archive series is extracted, an ninten2.ir intro TXT is added, and the
 # content is re-packed into header-encrypted (-hp) and really compressed (-m5)
 # password-protected RAR parts; otherwise byte-identical copies are uploaded.
-# New public links are verified, the site is updated through the existing
-# /api/v1/games/queue/sync-files endpoint, and only then is the old cloud
-# folder deleted.
+# New public links are verified and the site is updated through the existing
+# /api/v1/games/queue/sync-files endpoint. Old cloud folders are intentionally
+# kept: AbreHamrahi refuses every delete request, so no deletion is attempted.
 on:
   workflow_dispatch:
     inputs:
@@ -26,20 +26,15 @@ on:
         required: false
         default: '0'
         type: string
-      skip_delete:
-        description: 'Keep the old cloud folder after updating the site'
-        required: false
-        default: false
-        type: boolean
       upload_concurrency:
         description: 'Parallel 5MB chunk uploads per file (1-16)'
         required: false
-        default: '4'
+        default: '2'
         type: string
       download_connections:
         description: 'aria2 parallel connections per download (1-32, resume enabled)'
         required: false
-        default: '16'
+        default: '8'
         type: string
       repack:
         description: 'Extract downloaded archive, add ninten2.ir intro TXT, re-pack as password-protected RAR (like sync_games)'
@@ -121,8 +116,10 @@ jobs:
     if: ${{ needs.prepare.outputs.count != '0' }}
     strategy:
       fail-fast: false
-      # Strictly sequential: one game at a time, in manifest order.
-      max-parallel: 1
+      # Two games at a time. Each job has its own runner/disk; per-game
+      # download/upload connections are lowered to keep the shared cloud
+      # account load roughly the same as the old single-game setup.
+      max-parallel: 2
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     runs-on: ubuntu-latest
     timeout-minutes: 350
@@ -196,7 +193,6 @@ jobs:
           ABREHAMRAHI_REFRESH_TOKEN: ${{ secrets.ABREHAMRAHI_REFRESH_TOKEN }}
           INPUT_GAME_ID: ${{ matrix.game_id }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
-          INPUT_SKIP_DELETE: ${{ inputs.skip_delete }}
           INPUT_UPLOAD_CONCURRENCY: ${{ inputs.upload_concurrency }}
           INPUT_DOWNLOAD_CONNECTIONS: ${{ inputs.download_connections }}
           INPUT_REPACK: ${{ inputs.repack }}
@@ -228,7 +224,6 @@ jobs:
           echo "Using script: $SCRIPT"
           ARGS=(--game-id "$INPUT_GAME_ID" --upload-concurrency "$INPUT_UPLOAD_CONCURRENCY" --download-connections "$INPUT_DOWNLOAD_CONNECTIONS")
           if [ "$INPUT_DRY_RUN" = "true" ]; then ARGS+=(--dry-run); fi
-          if [ "$INPUT_SKIP_DELETE" = "true" ]; then ARGS+=(--skip-delete); fi
           if [ "$INPUT_REPACK" = "true" ]; then ARGS+=(--repack); fi
           if [ -n "$ZIP_PASSWORD" ]; then ARGS+=(--zip-password "$ZIP_PASSWORD"); fi
           if [ -n "$PART_SIZE_MB" ]; then ARGS+=(--part-size-mb "$PART_SIZE_MB"); fi
