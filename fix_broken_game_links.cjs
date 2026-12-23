@@ -675,7 +675,8 @@ function extractArchiveToDir(archivePath, outDir, password) {
             execSync(cmd, { stdio: 'pipe' });
             return true;
         } catch (e) {
-            errors.push(`${cmd.split(' ')[0]}: ${String(e.message).split('\n')[0].slice(0, 160)}`);
+            const stderr = e.stderr ? String(e.stderr).trim().split('\n').filter(Boolean).slice(-2).join(' / ') : '';
+            errors.push(`${cmd.split(' ')[0]}: ${(stderr || String(e.message).split('\n')[0]).slice(0, 200)}`);
             return false;
         }
     };
@@ -690,6 +691,12 @@ function extractArchiveToDir(archivePath, outDir, password) {
     if (isZip && hasUnzip && attempt(`unzip -o "${archivePath}" -d "${outDir}"`)) return;
     if (hasUnrar && attempt(`unrar x -o+ -y "${archivePath}" "${outDir}/"`)) return;
     if (hasRar && attempt(`rar x -o+ -y "${archivePath}" "${outDir}/"`)) return;
+    if (!has7z && !hasUnrar && !hasRar && !hasUnzip) {
+        throw new Error('NO EXTRACTION TOOL INSTALLED (7z/unrar/rar/unzip all missing). '
+            + 'RAR5 header-encrypted (-hp) archives require unrar or rar. '
+            + 'Install on Ubuntu: sudo add-apt-repository -y multiverse && sudo apt-get update && '
+            + 'sudo apt-get install -y aria2 rar unrar p7zip-full zip unzip');
+    }
     throw new Error(`All extractors failed for "${path.basename(archivePath)}": ${errors.join(' | ')}`);
 }
 
@@ -1890,6 +1897,22 @@ async function main() {
         return;
     }
     log(`🚀 Broken-link fixer: ${selected.length} game(s), dry-run=${DRY_RUN} (old folders are kept; cloud deletion is disabled)`);
+
+    // Fail fast & clearly if --repack is requested but the archive tools are missing.
+    if (REPACK) {
+        const need = ['aria2c', 'rar', 'unrar', '7z', 'zip', 'unzip'];
+        const have = need.filter(c => commandExists(c));
+        const missing = need.filter(c => !have.includes(c));
+        log(`   🛠️  Archive tools: ${have.join(', ') || '(none)'}${missing.length ? ` | missing: ${missing.join(', ')}` : ''}`);
+        if (!commandExists('unrar') && !commandExists('rar') && !commandExists('7z') && !commandExists('7za')) {
+            throw new Error('No extraction tool found (need unrar/rar/7z for --repack). Install on Ubuntu:\n'
+                + '  sudo add-apt-repository -y multiverse && sudo apt-get update && \\\n'
+                + '  sudo apt-get install -y aria2 rar unrar p7zip-full zip unzip');
+        }
+        if (!commandExists('unrar') && !commandExists('rar')) {
+            log('   ⚠️  unrar/rar not found: RAR5 header-encrypted (-hp) archives may fail to extract with 7z alone.');
+        }
+    }
 
     const catalog = await fetchCatalog();
     const cloud = await prepareCloud();
