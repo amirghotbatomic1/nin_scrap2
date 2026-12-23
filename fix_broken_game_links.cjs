@@ -912,17 +912,22 @@ async function repackPackageToCloud(pkg, ctx) {
             finalDir = path.join(finalDir, entries.find(e => e.isDirectory()).name);
         }
         payloadPath = finalDir;
-        // Source archive parts are no longer needed after extraction; free them
-        // before re-packing to cut peak disk usage roughly in half.
-        for (const d of downloaded) {
-            try { fs.rmSync(d.localPath, { force: true }); } catch (e) { /* ignore */ }
-        }
     } else {
         log('      📦 Source is not an archive; staging raw file(s) for repack...');
         fs.mkdirSync(stagedDir, { recursive: true });
         for (const d of downloaded) fs.copyFileSync(d.localPath, path.join(stagedDir, path.basename(d.localPath)));
         payloadPath = stagedDir;
     }
+
+    // Delete the old compressed source files ONLY after extraction/staging is
+    // complete, and BEFORE building the new archive — cuts peak disk usage.
+    let freedSrc = 0;
+    for (const d of downloaded) {
+        try { freedSrc += fs.statSync(d.localPath).size; } catch (e) { /* ignore */ }
+        try { fs.rmSync(d.localPath, { force: true }); } catch (e) { /* ignore */ }
+        try { fs.rmSync(`${d.localPath}.part`, { force: true }); } catch (e) { /* ignore */ }
+    }
+    log(`      🗑️ Removed ${downloaded.length} old compressed file(s) (${fmtSize(freedSrc)} freed) before re-packing.`);
 
     fs.writeFileSync(path.join(payloadPath, INTRO_TXT_NAME), INTRO_TXT_CONTENT, 'utf8');
     log(`      📝 Added ${INTRO_TXT_NAME}`);
@@ -952,6 +957,8 @@ async function repackPackageToCloud(pkg, ctx) {
             format: part.format,
             reused: false,
         });
+        // New part is uploaded and verified; free it before the next one.
+        try { fs.rmSync(part.path, { force: true }); } catch (e) { /* ignore */ }
     }
 
     return uploaded;
