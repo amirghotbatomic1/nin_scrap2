@@ -119,7 +119,7 @@ jobs:
       # Two games at a time. Each job has its own runner/disk; per-game
       # download/upload connections are lowered to keep the shared cloud
       # account load roughly the same as the old single-game setup.
-      max-parallel: 1
+      max-parallel: 2
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     runs-on: ubuntu-latest
     timeout-minutes: 350
