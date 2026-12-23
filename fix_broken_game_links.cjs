@@ -47,12 +47,6 @@ const args = process.argv.slice(2);
 const params = {};
 for (let i = 0; i < args.length; i++) {
     if (!args[i].startsWith('--')) continue;
-    const eq = args[i].indexOf('=');
-    if (eq > 2) {
-        // Support both --key=value and --key value
-        params[args[i].slice(2, eq)] = args[i].slice(eq + 1);
-        continue;
-    }
     const key = args[i].slice(2);
     const next = args[i + 1];
     const hasValue = next !== undefined && !next.startsWith('--');
@@ -72,16 +66,9 @@ const SYNC_TOKEN = params['sync-token'] || process.env.SYNC_API_TOKEN || '';
 const REFRESH_TOKEN = params['refresh-token'] || process.env.ABREHAMRAHI_REFRESH_TOKEN || '';
 const MANIFEST_FILE = path.resolve(__dirname, params.manifest || 'broken_games_2026-12-21.json');
 const OUT_DIR = path.resolve(__dirname, params['out-dir'] || 'out/fix_runs');
-// Temp dir for downloads/extraction/repack. /tmp on small cloud boxes can be
-// tiny or a separate tmpfs; point this at a disk with enough room (e.g. /workspace/tmp).
-const TEMP_ROOT = path.resolve(params['temp-dir'] || process.env.FIX_TEMP_DIR || os.tmpdir());
-const MIN_FREE_MB = Math.max(0, parseInt(params['min-free-mb'] || process.env.MIN_FREE_MB || '1024', 10) || 0);
 const CATALOG_FILE = params['catalog-file'] ? path.resolve(params['catalog-file']) : null;
 const DRY_RUN = boolParam('dry-run', false);
 const KEEP_TEMP = boolParam('keep-temp', false);
-// Before each game starts downloading, wipe leftover ninten2-fix-* temp dirs
-// (from this or earlier runs) so stale gigabytes never accumulate / cause ENOSPC.
-const CLEAN_TMP = boolParam('clean-tmp', true);
 const LIMIT_FILES = Math.max(0, parseInt(params['limit-files'] || '0', 10) || 0);
 const UPLOAD_CONCURRENCY = Math.max(1, Math.min(parseInt(params['upload-concurrency'] || '2', 10) || 2, 16));
 // Multi-connection download accelerator (aria2 is installed in the workflow, same as sync_games.yml).
@@ -124,9 +111,6 @@ const GAME_IDS = String(params['game-ids'] || '')
     .filter(n => Number.isFinite(n) && n > 0);
 
 const UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36';
-// eshterak.cloud caps/truncates single objects & responses around 1000 MiB.
-// Use explicit <=900 MiB Range requests for large files and detect truncated sources.
-const RANGE_CHUNK_BYTES = 900 * 1024 * 1024;
 
 // ---------------------------------------------------------------- helpers
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -134,48 +118,6 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 function log(msg) {
     console.log(msg);
 }
-
-/** Available free bytes on the filesystem holding dirPath (null if unknown). */
-function freeDiskBytes(dirPath) {
-    try {
-        if (typeof fs.statfsSync === 'function') {
-            const s = fs.statfsSync(dirPath);
-            return Number(s.bavail) * Number(s.bsize);
-        }
-    } catch (e) { /* fall through */ }
-    return null;
-}
-
-function fmtFreeSpace(dirPath) {
-    const b = freeDiskBytes(dirPath);
-    return b === null ? 'unknown' : fmtSize(b);
-}
-
-/** Remove stale ninten2-fix-* temp dirs in TEMP_ROOT and os.tmpdir() (our own only). */
-function cleanupOwnTempDirs() {
-    const roots = [...new Set([TEMP_ROOT, os.tmpdir()])];
-    let removed = 0;
-    let freed = 0;
-    for (const root of roots) {
-        let entries;
-        try { entries = fs.readdirSync(root); } catch (e) { continue; }
-        for (const name of entries) {
-            if (!name.startsWith('ninten2-fix-')) continue;
-            const full = path.join(root, name);
-            try {
-                if (!fs.lstatSync(full).isDirectory()) continue;
-                // Never delete the currently active temp dir of this process.
-                if (activeTempDir && path.resolve(full) === path.resolve(activeTempDir)) continue;
-                freed += getDirSize(full);
-                fs.rmSync(full, { recursive: true, force: true });
-                removed++;
-            } catch (e) { /* ignore busy/vanished dirs */ }
-        }
-    }
-    if (removed) log(`   🧹 Cleaned ${removed} leftover temp dir(s) (${fmtSize(freed)} freed).`);
-}
-
-let activeTempDir = null;
 
 function loadManifest() {
     const data = JSON.parse(fs.readFileSync(MANIFEST_FILE, 'utf8'));
@@ -196,10 +138,6 @@ if (params.matrix) {
 
 // --check-done only needs SYNC_API_TOKEN to read the site catalog (or no token with --catalog-file).
 const CHECK_DONE = boolParam('check-done', false);
-// In the main run, probe each game's current site links BEFORE downloading/repacking;
-// if every link is already healthy, skip the game entirely (no download, no cloud work).
-// Pass --skip-done=false to force reprocessing even healthy games.
-const SKIP_DONE = boolParam('skip-done', true);
 if (!CHECK_DONE && (!REFRESH_TOKEN || !SYNC_TOKEN)) {
     console.error('❌ Missing ABREHAMRAHI_REFRESH_TOKEN or SYNC_API_TOKEN.');
     process.exit(1);
@@ -675,8 +613,7 @@ function extractArchiveToDir(archivePath, outDir, password) {
             execSync(cmd, { stdio: 'pipe' });
             return true;
         } catch (e) {
-            const stderr = e.stderr ? String(e.stderr).trim().split('\n').filter(Boolean).slice(-2).join(' / ') : '';
-            errors.push(`${cmd.split(' ')[0]}: ${(stderr || String(e.message).split('\n')[0]).slice(0, 200)}`);
+            errors.push(`${cmd.split(' ')[0]}: ${String(e.message).split('\n')[0].slice(0, 160)}`);
             return false;
         }
     };
@@ -691,12 +628,6 @@ function extractArchiveToDir(archivePath, outDir, password) {
     if (isZip && hasUnzip && attempt(`unzip -o "${archivePath}" -d "${outDir}"`)) return;
     if (hasUnrar && attempt(`unrar x -o+ -y "${archivePath}" "${outDir}/"`)) return;
     if (hasRar && attempt(`rar x -o+ -y "${archivePath}" "${outDir}/"`)) return;
-    if (!has7z && !hasUnrar && !hasRar && !hasUnzip) {
-        throw new Error('NO EXTRACTION TOOL INSTALLED (7z/unrar/rar/unzip all missing). '
-            + 'RAR5 header-encrypted (-hp) archives require unrar or rar. '
-            + 'Install on Ubuntu: sudo add-apt-repository -y multiverse && sudo apt-get update && '
-            + 'sudo apt-get install -y aria2 rar unrar p7zip-full zip unzip');
-    }
     throw new Error(`All extractors failed for "${path.basename(archivePath)}": ${errors.join(' | ')}`);
 }
 
@@ -880,16 +811,6 @@ async function repackPackageToCloud(pkg, ctx) {
     fs.mkdirSync(pkgDir, { recursive: true });
     fs.mkdirSync(partsDir, { recursive: true });
 
-    // Always clean this package's temp files on success OR failure; otherwise a
-    // failed multi-GB download leaves gigabytes behind and cascades into ENOSPC.
-    try {
-    const srcBytes = pkg.files.reduce((a, f) => a + (Number(f.size) || 0), 0);
-    const freeBefore = freeDiskBytes(pkgDir);
-    log(`      💽 Free disk: ${fmtFreeSpace(pkgDir)} (source ${fmtSize(srcBytes)}, temp root ${TEMP_ROOT})`);
-    if (freeBefore !== null && MIN_FREE_MB > 0 && freeBefore < MIN_FREE_MB * 1048576) {
-        throw new Error(`insufficient disk space: ${fmtSize(freeBefore)} free < ${MIN_FREE_MB}MB minimum in ${TEMP_ROOT} (use --temp-dir to point to a larger disk)`);
-    }
-
     const downloaded = [];
     for (const f of pkg.files) {
         const localName = sanitizeFilename(f.name).replace(/[^a-zA-Z0-9._-]/g, '_');
@@ -926,16 +847,6 @@ async function repackPackageToCloud(pkg, ctx) {
         payloadPath = stagedDir;
     }
 
-    // Delete the old compressed source files ONLY after extraction/staging is
-    // complete, and BEFORE building the new archive — cuts peak disk usage.
-    let freedSrc = 0;
-    for (const d of downloaded) {
-        try { freedSrc += fs.statSync(d.localPath).size; } catch (e) { /* ignore */ }
-        try { fs.rmSync(d.localPath, { force: true }); } catch (e) { /* ignore */ }
-        try { fs.rmSync(`${d.localPath}.part`, { force: true }); } catch (e) { /* ignore */ }
-    }
-    log(`      🗑️ Removed ${downloaded.length} old compressed file(s) (${fmtSize(freedSrc)} freed) before re-packing.`);
-
     fs.writeFileSync(path.join(payloadPath, INTRO_TXT_NAME), INTRO_TXT_CONTENT, 'utf8');
     log(`      📝 Added ${INTRO_TXT_NAME}`);
 
@@ -964,14 +875,10 @@ async function repackPackageToCloud(pkg, ctx) {
             format: part.format,
             reused: false,
         });
-        // New part is uploaded and verified; free it before the next one.
-        try { fs.rmSync(part.path, { force: true }); } catch (e) { /* ignore */ }
     }
 
+    if (!KEEP_TEMP) fs.rmSync(pkgDir, { recursive: true, force: true });
     return uploaded;
-    } finally {
-        if (!KEEP_TEMP) fs.rmSync(pkgDir, { recursive: true, force: true });
-    }
 }
 
 function mapRowsToCloud(game, oldFiles, newFiles, brokenFileIds) {
@@ -1159,14 +1066,7 @@ function downloadViaAria2(urlStr, partPath, token, connections = DOWNLOAD_CONNEC
     if (sameHost && token) args.push(`--header=Authorization: Bearer ${token}`);
     args.push(urlStr);
 
-    // aria2 auto-parses all_proxy/ALL_PROXY from the environment and aborts on
-    // malformed values (e.g. a bare "socks5://..." or "http://..." with spaces).
-    // Strip those two vars for the child process; http_proxy/https_proxy remain.
-    const childEnv = { ...process.env };
-    delete childEnv.all_proxy;
-    delete childEnv.ALL_PROXY;
-
-    const res = spawnSync('aria2c', args, { stdio: 'inherit', env: childEnv });
+    const res = spawnSync('aria2c', args, { stdio: 'inherit' });
     if (res.error) throw res.error;
     if (res.status !== 0) {
         const size = fs.existsSync(partPath) ? fs.statSync(partPath).size : 0;
@@ -1175,118 +1075,13 @@ function downloadViaAria2(urlStr, partPath, token, connections = DOWNLOAD_CONNEC
     return fs.existsSync(partPath) ? fs.statSync(partPath).size : 0;
 }
 
-/** 1-byte Range GET returning the true remote object total size, or null. */
-function probeRemoteTotal(urlStr, token, redirectsLeft = 8, timeoutMs = 30000) {
-    return new Promise((resolve) => {
-        let u;
-        try { u = new URL(urlStr); } catch (e) { return resolve(null); }
-        const client = u.protocol === 'https:' ? https : http;
-        const sameHost = u.hostname === HAMRAHI_HOST || u.hostname.endsWith('.eshterak.cloud') || u.hostname === 'eshterak.cloud' || u.hostname === 'abrehamrahi.ir';
-        const headers = { 'User-Agent': UA, 'Accept': '*/*', 'Range': 'bytes=0-0' };
-        if (sameHost && token) headers['Authorization'] = `Bearer ${token}`;
-        const req = client.request({
-            hostname: u.hostname,
-            port: u.port || (u.protocol === 'https:' ? 443 : 80),
-            path: u.pathname + u.search,
-            method: 'GET',
-            headers,
-            timeout: timeoutMs,
-        }, res => {
-            if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && redirectsLeft > 0) {
-                res.resume();
-                return probeRemoteTotal(new URL(res.headers.location, u).toString(), token, redirectsLeft - 1, timeoutMs).then(resolve);
-            }
-            const cr = String(res.headers['content-range'] || '');
-            const m = cr.match(/\/(\d+)\s*$/);
-            const total = m ? Number(m[1]) : (res.statusCode === 200 ? Number(res.headers['content-length']) || 0 : 0);
-            res.destroy(); // never read the body
-            resolve(total > 0 ? total : null);
-        });
-        req.on('timeout', () => req.destroy(new Error('probe timeout')));
-        req.on('error', () => resolve(null));
-        req.end();
-    });
-}
-
-/** Fetch one explicit byte range [start,end] and append it to partPath. */
-function downloadRangeChunk(urlStr, partPath, start, end, token, redirectsLeft = 8) {
-    return new Promise((resolve, reject) => {
-        let u;
-        try { u = new URL(urlStr); } catch (e) { return reject(e); }
-        const client = u.protocol === 'https:' ? https : http;
-        const sameHost = u.hostname === HAMRAHI_HOST || u.hostname.endsWith('.eshterak.cloud') || u.hostname === 'eshterak.cloud' || u.hostname === 'abrehamrahi.ir';
-        const headers = { 'User-Agent': UA, 'Accept': '*/*', 'Range': `bytes=${start}-${end}` };
-        if (sameHost && token) headers['Authorization'] = `Bearer ${token}`;
-        const req = client.request({
-            hostname: u.hostname,
-            port: u.port || (u.protocol === 'https:' ? 443 : 80),
-            path: u.pathname + u.search,
-            method: 'GET',
-            headers,
-            timeout: 120000,
-        }, res => {
-            if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && redirectsLeft > 0) {
-                res.resume();
-                return downloadRangeChunk(new URL(res.headers.location, u).toString(), partPath, start, end, token, redirectsLeft - 1)
-                    .then(resolve, reject);
-            }
-            if (res.statusCode !== 206) {
-                let body = '';
-                res.on('data', c => { if (body.length < 300) body += c.toString('utf8'); });
-                res.on('end', () => reject(new Error(`range ${start}-${end} returned HTTP ${res.statusCode} (expected 206): ${body.slice(0, 150)}`)));
-                return;
-            }
-            const expected = end - start + 1;
-            const file = fs.createWriteStream(partPath, { flags: 'a' });
-            let received = 0;
-            res.on('data', chunk => { received += chunk.length; });
-            res.on('error', err => { file.destroy(); reject(err); });
-            file.on('error', err => { res.destroy(); reject(err); });
-            res.pipe(file);
-            file.on('finish', () => file.close(() => {
-                if (received !== expected) return reject(new Error(`range ${start}-${end} short read: ${received} != ${expected}`));
-                resolve(received);
-            }));
-        });
-        req.on('timeout', () => req.destroy(new Error('range request timeout')));
-        req.on('error', reject);
-        req.end();
-    });
-}
-
-/** Append [startOffset,totalSize) to partPath in <=900 MiB Range chunks. */
-async function downloadViaRanges(urlStr, partPath, startOffset, totalSize, token) {
-    let start = startOffset;
-    while (start < totalSize) {
-        const end = Math.min(start + RANGE_CHUNK_BYTES - 1, totalSize - 1);
-        await downloadRangeChunk(urlStr, partPath, start, end, token);
-        start = end + 1;
-        log(`      ⬇️  ${(start / 1048576).toFixed(1)} MB / ${(totalSize / 1048576).toFixed(1)} MB (ranged)`);
-    }
-    return fs.statSync(partPath).size;
-}
-
 async function downloadWithRetries(urlStr, destPath, expectedSize, tries = 6) {
     const part = `${destPath}.part`;
     const useAria2 = hasAria2();
     let lastErr;
-    let probed = false;
-    let remoteTotal = null;
     for (let attempt = 1; attempt <= tries; attempt++) {
         try {
             const token = await getToken();
-            // Probe the true remote size once. Cloud objects >~1 GB are sometimes
-            // truncated at upload time (metadata says 2000 MiB, object is 1000 MiB).
-            // Detect that up front instead of retrying 6x on a hopeless size mismatch.
-            if (!probed && expectedSize > 0) {
-                probed = true;
-                remoteTotal = await probeRemoteTotal(urlStr, token);
-                if (remoteTotal && remoteTotal < expectedSize) {
-                    const err = new Error(`source object truncated on cloud: remote ${fmtSize(remoteTotal)} (${remoteTotal} B) < metadata ${fmtSize(expectedSize)} (${expectedSize} B); cannot repair from this source`);
-                    err.truncatedSource = true;
-                    throw err;
-                }
-            }
             if (useAria2) {
                 log(`      ⚡ Downloading via aria2 (${DOWNLOAD_CONNECTIONS} connections, resume enabled)...`);
                 await downloadViaAria2(urlStr, part, token);
@@ -1295,22 +1090,11 @@ async function downloadWithRetries(urlStr, destPath, expectedSize, tries = 6) {
             }
             const size = fs.existsSync(part) ? fs.statSync(part).size : 0;
             if (expectedSize > 0 && size !== expectedSize) {
-                // Response may be capped (~1000 MiB) while the remote object is whole:
-                // fetch the remaining bytes with explicit Range requests.
-                if (size > 0 && size < expectedSize && (!remoteTotal || remoteTotal >= expectedSize)) {
-                    log(`      ⚠️ Stream stopped at ${fmtSize(size)} of ${fmtSize(expectedSize)}; resuming tail via ranged requests...`);
-                    const finalSize = await downloadViaRanges(urlStr, part, size, expectedSize, token);
-                    if (finalSize === expectedSize) {
-                        fs.renameSync(part, destPath);
-                        return finalSize;
-                    }
-                }
                 throw new Error(`size mismatch: downloaded ${size}, expected ${expectedSize}`);
             }
             fs.renameSync(part, destPath);
             return size;
         } catch (e) {
-            if (e.truncatedSource) throw e; // fail fast, no retries
             lastErr = e;
             log(`      ⚠️ Download attempt ${attempt}/${tries} failed: ${e.message}`);
             if (attempt < tries) await sleep(2000 * Math.min(attempt, 5));
@@ -1619,9 +1403,7 @@ async function processGame(gameId, catalog, cloud) {
 
     // Ensure subfolder cache for the new folder.
     const folderCache = new Map([['', newFolderId]]);
-    fs.mkdirSync(TEMP_ROOT, { recursive: true });
-    const tempDir = fs.mkdtempSync(path.join(TEMP_ROOT, `ninten2-fix-${game.id}-`));
-    activeTempDir = tempDir;
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `ninten2-fix-${game.id}-`));
     const failures = [];
     const repackPackages = [];
 
@@ -1848,24 +1630,6 @@ function appendStepSummary(summary) {
     fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join('\n'));
 }
 
-/** Probe all unique site download URLs for a game; returns { done, bad, total }. */
-async function probeGameLinks(game, logBroken = true) {
-    const urls = [...new Set((game.files || []).map(f => f.download_url).filter(u => /^https?:\/\//i.test(u || '')))];
-    let bad = 0;
-    const batchSize = 8;
-    for (let i = 0; i < urls.length; i += batchSize) {
-        const batch = urls.slice(i, i + batchSize);
-        const results = await Promise.all(batch.map(u => probeOnce(u, 6, 20000)));
-        for (let j = 0; j < batch.length; j++) {
-            if (!results[j].ok) {
-                bad++;
-                if (logBroken) log(`   ❌ Broken: ${batch[j]} (${results[j].reason || results[j].error || 'unknown'})`);
-            }
-        }
-    }
-    return { done: bad === 0 && urls.length > 0, bad, total: urls.length };
-}
-
 /** Fast pre-check: are all site download links for this game already healthy (updated)? */
 async function checkGameDone() {
     const id = GAME_ID;
@@ -1877,11 +1641,24 @@ async function checkGameDone() {
         if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, 'already_done=false\n');
         return;
     }
-    log(`🔎 Game #${id}: checking ${new Set(game.files.map(f => f.download_url).filter(u => /^https?:\/\//i.test(u || ''))).size} existing site link(s)...`);
-    const { done, bad, total } = await probeGameLinks(game);
+    const urls = [...new Set(game.files.map(f => f.download_url).filter(u => /^https?:\/\//i.test(u || '')))];
+    log(`🔎 Game #${id}: checking ${urls.length} existing site link(s)...`);
+    let bad = 0;
+    const batchSize = 8;
+    for (let i = 0; i < urls.length; i += batchSize) {
+        const batch = urls.slice(i, i + batchSize);
+        const results = await Promise.all(batch.map(u => probeOnce(u, 6, 20000)));
+        for (let j = 0; j < batch.length; j++) {
+            if (!results[j].ok) {
+                bad++;
+                log(`   ❌ Broken: ${batch[j]} (${results[j].reason || results[j].error || 'unknown'})`);
+            }
+        }
+    }
+    const done = bad === 0 && urls.length > 0;
     log(done
-        ? `✅ Game #${id}: all ${total} link(s) healthy -> already updated, skipping.`
-        : `⏳ Game #${id}: ${bad}/${total} link(s) broken -> needs fixing.`);
+        ? `✅ Game #${id}: all ${urls.length} link(s) healthy -> already updated, skipping.`
+        : `⏳ Game #${id}: ${bad}/${urls.length} link(s) broken -> needs fixing.`);
     if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, `already_done=${done ? 'true' : 'false'}\n`);
 }
 
@@ -1898,57 +1675,22 @@ async function main() {
     }
     log(`🚀 Broken-link fixer: ${selected.length} game(s), dry-run=${DRY_RUN} (old folders are kept; cloud deletion is disabled)`);
 
-    // Fail fast & clearly if --repack is requested but the archive tools are missing.
-    if (REPACK) {
-        const need = ['aria2c', 'rar', 'unrar', '7z', 'zip', 'unzip'];
-        const have = need.filter(c => commandExists(c));
-        const missing = need.filter(c => !have.includes(c));
-        log(`   🛠️  Archive tools: ${have.join(', ') || '(none)'}${missing.length ? ` | missing: ${missing.join(', ')}` : ''}`);
-        if (!commandExists('unrar') && !commandExists('rar') && !commandExists('7z') && !commandExists('7za')) {
-            throw new Error('No extraction tool found (need unrar/rar/7z for --repack). Install on Ubuntu:\n'
-                + '  sudo add-apt-repository -y multiverse && sudo apt-get update && \\\n'
-                + '  sudo apt-get install -y aria2 rar unrar p7zip-full zip unzip');
-        }
-        if (!commandExists('unrar') && !commandExists('rar')) {
-            log('   ⚠️  unrar/rar not found: RAR5 header-encrypted (-hp) archives may fail to extract with 7z alone.');
-        }
-    }
-
     const catalog = await fetchCatalog();
     const cloud = await prepareCloud();
     log(`   ☁️ Cloud roots: ${cloud.nsRoots.map(r => `${r.name}(${r.id})`).join(', ')}; game folders: ${cloud.folders.length}`);
 
     let failed = 0;
-    let skippedDone = 0;
     for (const item of selected) {
-        const gameId = Number(item.game_id);
         try {
-            // Fast pre-check BEFORE any download/repack/upload: if every site link
-            // for this game is already healthy, skip it entirely.
-            if (SKIP_DONE) {
-                const game = catalog.find(g => Number(g.id) === gameId);
-                if (game && game.files && game.files.length) {
-                    const { done, bad, total } = await probeGameLinks(game);
-                    if (done) {
-                        skippedDone++;
-                        log(`⏭️ Game #${gameId}: all ${total} link(s) healthy -> already fixed, skipping (no download/repack/upload).`);
-                        continue;
-                    }
-                    log(`   ⏳ Game #${gameId}: ${bad}/${total} link(s) broken -> proceeding.`);
-                }
-            }
-            // Wipe stale temp dirs BEFORE this game's download begins (not needed
-            // for games we just skipped above). Guarantees a clean disk each game.
-            if (CLEAN_TMP) cleanupOwnTempDirs();
-            const summary = await processGame(gameId, catalog, cloud);
+            const summary = await processGame(Number(item.game_id), catalog, cloud);
             if (!DRY_RUN) appendStepSummary(summary);
         } catch (err) {
             failed++;
-            console.error(`❌ Game #${gameId} failed: ${err.message}`);
+            console.error(`❌ Game #${item.game_id} failed: ${err.message}`);
         }
     }
     log('============================================================');
-    log(`🏁 Finished. Games: ${selected.length}, already-fixed skipped: ${skippedDone}, failed: ${failed}`);
+    log(`🏁 Finished. Games: ${selected.length}, failed: ${failed}`);
     if (failed > 0) process.exitCode = 1;
 }
 

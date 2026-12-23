@@ -10,13 +10,6 @@ const fs = require('fs');
 const path = require('path');
 
 const CHUNK_SIZE = 5242880; // 5MB standard chunk size for AbreHamrahi
-const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36';
-// Box / slow links can stall a 5MB PUT past 60s, especially with many parallel
-// workers. Make the per-chunk timeout & retry count tunable via env vars.
-const CHUNK_TIMEOUT_MS = Math.max(15000, parseInt(process.env.HAMRAHI_CHUNK_TIMEOUT_MS || '180000', 10) || 180000);
-const CHUNK_RETRIES = Math.max(1, parseInt(process.env.HAMRAHI_CHUNK_RETRIES || '6', 10) || 6);
-// Jittered exponential backoff: avoids all parallel workers retrying in lockstep.
-const backoffMs = (attempt) => Math.round(Math.min(2000 * Math.pow(2, attempt), 20000) * (0.6 + Math.random() * 0.8));
 
 // AbreHamrahi moved from abrehamrahi.ir to eshterak.cloud; allow overriding via env.
 const HAMRAHI_HOST = (process.env.ABREHAMRAHI_HOST || process.env.HAMRAHI_HOST || 'eshterak.cloud').trim();
@@ -80,8 +73,7 @@ function request(options, data = null, retries = 3, timeoutMs = 30000) {
     });
 }
 
-function putChunk(urlStr, buffer, retries = CHUNK_RETRIES, timeoutMs = CHUNK_TIMEOUT_MS) {
-    const attempt = CHUNK_RETRIES - retries;
+function putChunk(urlStr, buffer, retries = 3, timeoutMs = 60000) {
     return new Promise((resolve, reject) => {
         const url = new URL(urlStr);
         const req = https.request({
@@ -90,9 +82,7 @@ function putChunk(urlStr, buffer, retries = CHUNK_RETRIES, timeoutMs = CHUNK_TIM
             path: url.pathname + url.search,
             method: 'PUT',
             headers: {
-                'Content-Length': buffer.length,
-                'User-Agent': UA,
-                'Accept': '*/*'
+                'Content-Length': buffer.length
             },
             timeout: timeoutMs
         }, (res) => {
@@ -105,9 +95,8 @@ function putChunk(urlStr, buffer, retries = CHUNK_RETRIES, timeoutMs = CHUNK_TIM
                         etag: res.headers.etag ? res.headers.etag.replace(/"/g, '') : ''
                     });
                 } else if (retries > 0) {
-                    const wait = backoffMs(attempt);
-                    console.log(`\n⚠️ Chunk failed with status ${res.statusCode}. Retrying (${retries} left, wait ${wait / 1000}s)...`);
-                    setTimeout(() => resolve(putChunk(urlStr, buffer, retries - 1, timeoutMs)), wait);
+                    console.log(`\n⚠️ Chunk failed with status ${res.statusCode}. Retrying (${retries} left)...`);
+                    setTimeout(() => resolve(putChunk(urlStr, buffer, retries - 1, timeoutMs)), 2000);
                 } else {
                     reject(new Error(`Failed to upload chunk: HTTP ${res.statusCode}`));
                 }
@@ -120,9 +109,8 @@ function putChunk(urlStr, buffer, retries = CHUNK_RETRIES, timeoutMs = CHUNK_TIM
 
         req.on('error', (err) => {
             if (retries > 0) {
-                const wait = backoffMs(attempt);
-                console.log(`\n⚠️ Network error: ${err.message}. Retrying (${retries} left, wait ${wait / 1000}s)...`);
-                setTimeout(() => resolve(putChunk(urlStr, buffer, retries - 1, timeoutMs)), wait);
+                console.log(`\n⚠️ Network error: ${err.message}. Retrying (${retries} left)...`);
+                setTimeout(() => resolve(putChunk(urlStr, buffer, retries - 1, timeoutMs)), 2000);
             } else {
                 reject(err);
             }
