@@ -47,6 +47,12 @@ const args = process.argv.slice(2);
 const params = {};
 for (let i = 0; i < args.length; i++) {
     if (!args[i].startsWith('--')) continue;
+    const eq = args[i].indexOf('=');
+    if (eq > 2) {
+        // Support both --key=value and --key value
+        params[args[i].slice(2, eq)] = args[i].slice(eq + 1);
+        continue;
+    }
     const key = args[i].slice(2);
     const next = args[i + 1];
     const hasValue = next !== undefined && !next.startsWith('--');
@@ -138,6 +144,10 @@ if (params.matrix) {
 
 // --check-done only needs SYNC_API_TOKEN to read the site catalog (or no token with --catalog-file).
 const CHECK_DONE = boolParam('check-done', false);
+// In the main run, probe each game's current site links BEFORE downloading/repacking;
+// if every link is already healthy, skip the game entirely (no download, no cloud work).
+// Pass --skip-done=false to force reprocessing even healthy games.
+const SKIP_DONE = boolParam('skip-done', true);
 if (!CHECK_DONE && (!REFRESH_TOKEN || !SYNC_TOKEN)) {
     console.error('❌ Missing ABREHAMRAHI_REFRESH_TOKEN or SYNC_API_TOKEN.');
     process.exit(1);
@@ -1066,7 +1076,14 @@ function downloadViaAria2(urlStr, partPath, token, connections = DOWNLOAD_CONNEC
     if (sameHost && token) args.push(`--header=Authorization: Bearer ${token}`);
     args.push(urlStr);
 
-    const res = spawnSync('aria2c', args, { stdio: 'inherit' });
+    // aria2 auto-parses all_proxy/ALL_PROXY from the environment and aborts on
+    // malformed values (e.g. a bare "socks5://..." or "http://..." with spaces).
+    // Strip those two vars for the child process; http_proxy/https_proxy remain.
+    const childEnv = { ...process.env };
+    delete childEnv.all_proxy;
+    delete childEnv.ALL_PROXY;
+
+    const res = spawnSync('aria2c', args, { stdio: 'inherit', env: childEnv });
     if (res.error) throw res.error;
     if (res.status !== 0) {
         const size = fs.existsSync(partPath) ? fs.statSync(partPath).size : 0;
@@ -1630,6 +1647,24 @@ function appendStepSummary(summary) {
     fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join('\n'));
 }
 
+/** Probe all unique site download URLs for a game; returns { done, bad, total }. */
+async function probeGameLinks(game, logBroken = true) {
+    const urls = [...new Set((game.files || []).map(f => f.download_url).filter(u => /^https?:\/\//i.test(u || '')))];
+    let bad = 0;
+    const batchSize = 8;
+    for (let i = 0; i < urls.length; i += batchSize) {
+        const batch = urls.slice(i, i + batchSize);
+        const results = await Promise.all(batch.map(u => probeOnce(u, 6, 20000)));
+        for (let j = 0; j < batch.length; j++) {
+            if (!results[j].ok) {
+                bad++;
+                if (logBroken) log(`   ❌ Broken: ${batch[j]} (${results[j].reason || results[j].error || 'unknown'})`);
+            }
+        }
+    }
+    return { done: bad === 0 && urls.length > 0, bad, total: urls.length };
+}
+
 /** Fast pre-check: are all site download links for this game already healthy (updated)? */
 async function checkGameDone() {
     const id = GAME_ID;
@@ -1641,24 +1676,11 @@ async function checkGameDone() {
         if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, 'already_done=false\n');
         return;
     }
-    const urls = [...new Set(game.files.map(f => f.download_url).filter(u => /^https?:\/\//i.test(u || '')))];
-    log(`🔎 Game #${id}: checking ${urls.length} existing site link(s)...`);
-    let bad = 0;
-    const batchSize = 8;
-    for (let i = 0; i < urls.length; i += batchSize) {
-        const batch = urls.slice(i, i + batchSize);
-        const results = await Promise.all(batch.map(u => probeOnce(u, 6, 20000)));
-        for (let j = 0; j < batch.length; j++) {
-            if (!results[j].ok) {
-                bad++;
-                log(`   ❌ Broken: ${batch[j]} (${results[j].reason || results[j].error || 'unknown'})`);
-            }
-        }
-    }
-    const done = bad === 0 && urls.length > 0;
+    log(`🔎 Game #${id}: checking ${new Set(game.files.map(f => f.download_url).filter(u => /^https?:\/\//i.test(u || ''))).size} existing site link(s)...`);
+    const { done, bad, total } = await probeGameLinks(game);
     log(done
-        ? `✅ Game #${id}: all ${urls.length} link(s) healthy -> already updated, skipping.`
-        : `⏳ Game #${id}: ${bad}/${urls.length} link(s) broken -> needs fixing.`);
+        ? `✅ Game #${id}: all ${total} link(s) healthy -> already updated, skipping.`
+        : `⏳ Game #${id}: ${bad}/${total} link(s) broken -> needs fixing.`);
     if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, `already_done=${done ? 'true' : 'false'}\n`);
 }
 
@@ -1680,17 +1702,33 @@ async function main() {
     log(`   ☁️ Cloud roots: ${cloud.nsRoots.map(r => `${r.name}(${r.id})`).join(', ')}; game folders: ${cloud.folders.length}`);
 
     let failed = 0;
+    let skippedDone = 0;
     for (const item of selected) {
+        const gameId = Number(item.game_id);
         try {
-            const summary = await processGame(Number(item.game_id), catalog, cloud);
+            // Fast pre-check BEFORE any download/repack/upload: if every site link
+            // for this game is already healthy, skip it entirely.
+            if (SKIP_DONE) {
+                const game = catalog.find(g => Number(g.id) === gameId);
+                if (game && game.files && game.files.length) {
+                    const { done, bad, total } = await probeGameLinks(game);
+                    if (done) {
+                        skippedDone++;
+                        log(`⏭️ Game #${gameId}: all ${total} link(s) healthy -> already fixed, skipping (no download/repack/upload).`);
+                        continue;
+                    }
+                    log(`   ⏳ Game #${gameId}: ${bad}/${total} link(s) broken -> proceeding.`);
+                }
+            }
+            const summary = await processGame(gameId, catalog, cloud);
             if (!DRY_RUN) appendStepSummary(summary);
         } catch (err) {
             failed++;
-            console.error(`❌ Game #${item.game_id} failed: ${err.message}`);
+            console.error(`❌ Game #${gameId} failed: ${err.message}`);
         }
     }
     log('============================================================');
-    log(`🏁 Finished. Games: ${selected.length}, failed: ${failed}`);
+    log(`🏁 Finished. Games: ${selected.length}, already-fixed skipped: ${skippedDone}, failed: ${failed}`);
     if (failed > 0) process.exitCode = 1;
 }
 
