@@ -79,6 +79,9 @@ const MIN_FREE_MB = Math.max(0, parseInt(params['min-free-mb'] || process.env.MI
 const CATALOG_FILE = params['catalog-file'] ? path.resolve(params['catalog-file']) : null;
 const DRY_RUN = boolParam('dry-run', false);
 const KEEP_TEMP = boolParam('keep-temp', false);
+// Before each game starts downloading, wipe leftover ninten2-fix-* temp dirs
+// (from this or earlier runs) so stale gigabytes never accumulate / cause ENOSPC.
+const CLEAN_TMP = boolParam('clean-tmp', true);
 const LIMIT_FILES = Math.max(0, parseInt(params['limit-files'] || '0', 10) || 0);
 const UPLOAD_CONCURRENCY = Math.max(1, Math.min(parseInt(params['upload-concurrency'] || '2', 10) || 2, 16));
 // Multi-connection download accelerator (aria2 is installed in the workflow, same as sync_games.yml).
@@ -147,6 +150,32 @@ function fmtFreeSpace(dirPath) {
     const b = freeDiskBytes(dirPath);
     return b === null ? 'unknown' : fmtSize(b);
 }
+
+/** Remove stale ninten2-fix-* temp dirs in TEMP_ROOT and os.tmpdir() (our own only). */
+function cleanupOwnTempDirs() {
+    const roots = [...new Set([TEMP_ROOT, os.tmpdir()])];
+    let removed = 0;
+    let freed = 0;
+    for (const root of roots) {
+        let entries;
+        try { entries = fs.readdirSync(root); } catch (e) { continue; }
+        for (const name of entries) {
+            if (!name.startsWith('ninten2-fix-')) continue;
+            const full = path.join(root, name);
+            try {
+                if (!fs.lstatSync(full).isDirectory()) continue;
+                // Never delete the currently active temp dir of this process.
+                if (activeTempDir && path.resolve(full) === path.resolve(activeTempDir)) continue;
+                freed += getDirSize(full);
+                fs.rmSync(full, { recursive: true, force: true });
+                removed++;
+            } catch (e) { /* ignore busy/vanished dirs */ }
+        }
+    }
+    if (removed) log(`   🧹 Cleaned ${removed} leftover temp dir(s) (${fmtSize(freed)} freed).`);
+}
+
+let activeTempDir = null;
 
 function loadManifest() {
     const data = JSON.parse(fs.readFileSync(MANIFEST_FILE, 'utf8'));
@@ -1578,6 +1607,7 @@ async function processGame(gameId, catalog, cloud) {
     const folderCache = new Map([['', newFolderId]]);
     fs.mkdirSync(TEMP_ROOT, { recursive: true });
     const tempDir = fs.mkdtempSync(path.join(TEMP_ROOT, `ninten2-fix-${game.id}-`));
+    activeTempDir = tempDir;
     const failures = [];
     const repackPackages = [];
 
@@ -1877,6 +1907,9 @@ async function main() {
                     log(`   ⏳ Game #${gameId}: ${bad}/${total} link(s) broken -> proceeding.`);
                 }
             }
+            // Wipe stale temp dirs BEFORE this game's download begins (not needed
+            // for games we just skipped above). Guarantees a clean disk each game.
+            if (CLEAN_TMP) cleanupOwnTempDirs();
             const summary = await processGame(gameId, catalog, cloud);
             if (!DRY_RUN) appendStepSummary(summary);
         } catch (err) {
