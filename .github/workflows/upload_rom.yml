@@ -153,6 +153,9 @@ jobs:
         id: upload_step
         env:
           ABREHAMRAHI_REFRESH_TOKEN: ${{ secrets.ABREHAMRAHI_REFRESH_TOKEN }}
+          HOST_UPLOAD_URL: ${{ secrets.HOST_UPLOAD_URL }}
+          HOST_UPLOAD_TOKEN: ${{ secrets.HOST_UPLOAD_TOKEN }}
+          HOST_UPLOAD_CONCURRENCY: ${{ vars.HOST_UPLOAD_CONCURRENCY || '8' }}
         run: |
           FOLDER_PATH="${{ github.event.inputs.folder_path }}"
           PLATFORM="${{ github.event.inputs.platform }}"
@@ -172,6 +175,7 @@ jobs:
           touch $SUMMARY_FILE
 
           PACKAGED_DIR="$GITHUB_WORKSPACE/downloads/packaged"
+          HOST_FILE_ARGS=()
 
           for part_file in "$PACKAGED_DIR"/*; do
             if [ -f "$part_file" ]; then
@@ -180,10 +184,15 @@ jobs:
               echo "🚀 Uploading Part: $PART_NAME"
               
               node hamrahi_uploader.cjs --file "$part_file" --folder "$FOLDER_PATH" --name "$PART_NAME" --concurrency 4
-              
+              HOST_FILE_ARGS+=(--file "$part_file")
               echo "- **فایل:** \`$PART_NAME\`" >> $SUMMARY_FILE
             fi
           done
+
+          # Upload all parts to the shared host in one multi-connection batch
+          if [ -n "$HOST_UPLOAD_URL" ] && [ -n "$HOST_UPLOAD_TOKEN" ] && [ "${#HOST_FILE_ARGS[@]}" -gt 0 ]; then
+            node host_uploader.cjs "${HOST_FILE_ARGS[@]}" --folder "$FOLDER_PATH"
+          fi
 
       - name: 📋 Display Summary and Public Download Links
         if: always()

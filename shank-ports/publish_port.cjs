@@ -60,6 +60,25 @@ const {
     uploadFileToHamrahi,
 } = loadUploader();
 
+function loadHostUploader() {
+    const candidates = [
+        '../host_uploader.cjs',
+        './host_uploader.cjs',
+        '../../host_uploader.cjs',
+        path.join(process.cwd(), 'host_uploader.cjs'),
+        path.join(process.cwd(), 'scripts', 'youtube-downloader', 'host_uploader.cjs'),
+    ];
+    for (const candidate of candidates) {
+        try {
+            return require(candidate);
+        } catch (e) {
+            if (!/Cannot find module/.test(e.message)) throw e;
+        }
+    }
+    return null;
+}
+const hostUploader = loadHostUploader();
+
 // ------------------------------------------------------------------ IGN
 
 // IGN answers 403 to plain requests and rate-limits by user agent, so requests rotate the
@@ -403,7 +422,8 @@ async function storeMedia(accessToken, refreshToken, outDir, cfg, scrapedData, {
             } else {
                 const folderPath = `Videos/${titleFolder}`;
                 const folderId = await resolveFolderPath(accessToken, folderPath, refreshToken);
-                const up = await uploadFileToHamrahi(accessToken, trailerFile, folderId, path.basename(trailerFile), refreshToken);
+                let up = await uploadFileToHamrahi(accessToken, trailerFile, folderId, path.basename(trailerFile), refreshToken);
+                if (hostUploader) up = await hostUploader.mirrorAndPickUrl(up, trailerFile, folderPath, path.basename(trailerFile));
                 if (up?.public_url) {
                     scrapedData.local_trailer_url = up.public_url;
                     console.log(`       ✅ trailer stored in AbreHamrahi/${folderPath}`);
@@ -428,7 +448,8 @@ async function storeMedia(accessToken, refreshToken, outDir, cfg, scrapedData, {
             } else {
                 const folderPath = `Screenshots/${titleFolder}`;
                 const folderId = await resolveFolderPath(accessToken, folderPath, refreshToken);
-                const up = await uploadFileToHamrahi(accessToken, file, folderId, path.basename(file), refreshToken);
+                let up = await uploadFileToHamrahi(accessToken, file, folderId, path.basename(file), refreshToken);
+                if (hostUploader) up = await hostUploader.mirrorAndPickUrl(up, file, folderPath, path.basename(file));
                 stored.push(up?.public_url || url);
             }
             fs.rmSync(file, { force: true });
@@ -561,6 +582,9 @@ async function run() {
             }
         }
         if (!uploaded) uploaded = await uploadFileToHamrahi(accessToken, part.path, folderId, part.name, refreshToken);
+        if (hostUploader) {
+            uploaded = await hostUploader.mirrorAndPickUrl(uploaded, part.path, folderPath, part.name);
+        }
         if (!uploaded?.public_url || !String(uploaded.public_url).startsWith('http')) {
             throw new Error(`No public link came back for part ${part.name}`);
         }

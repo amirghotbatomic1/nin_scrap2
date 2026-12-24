@@ -38,6 +38,7 @@ const {
     findExistingFileInHamrahi,
     uploadFileToHamrahi
 } = require('./hamrahi_uploader.cjs');
+const { mirrorAndPickUrl } = require('./host_uploader.cjs');
 
 // Parse CLI flags
 const args = process.argv.slice(2);
@@ -1629,6 +1630,7 @@ async function run() {
                                 if (!partUploadResult) {
                                     partUploadResult = await uploadFileToHamrahi(currentAccessToken, part.path, folderId, part.name, REFRESH_TOKEN);
                                 }
+                                partUploadResult = await mirrorAndPickUrl(partUploadResult, part.path, targetHamrahiFolder, part.name);
 
                                 if (!partUploadResult || !partUploadResult.public_url || !partUploadResult.public_url.startsWith('http')) {
                                     throw new Error(`Failed to obtain a valid public download link for part: ${part.name}`);

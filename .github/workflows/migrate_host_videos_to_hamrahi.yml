@@ -76,6 +76,10 @@ jobs:
           INPUT_TYPES: ${{ inputs.types }}
           INPUT_CONCURRENCY: ${{ inputs.concurrency }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          HOST_UPLOAD_URL: ${{ secrets.HOST_UPLOAD_URL }}
+          HOST_UPLOAD_TOKEN: ${{ secrets.HOST_UPLOAD_TOKEN }}
+          HOST_UPLOAD_CONCURRENCY: ${{ vars.HOST_UPLOAD_CONCURRENCY || '8' }}
+          HOST_UPLOAD_PRIMARY: ${{ vars.HOST_UPLOAD_PRIMARY || 'true' }}
         run: |
           # The script may live at the repo root (dedicated workflows repo) or
           # under scripts/youtube-downloader in the full application repo.

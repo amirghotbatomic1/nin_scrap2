@@ -24,6 +24,7 @@ const {
     uploadFileToHamrahi,
     findExistingFileInHamrahi
 } = require('./hamrahi_uploader.cjs');
+const { mirrorAndPickUrl } = require('./host_uploader.cjs');
 
 // ------------------------------------------------------------------ config
 const args = process.argv.slice(2);
@@ -268,7 +269,13 @@ async function main() {
                     console.log(`   ⬇️ Downloading from ${HOST}...`);
                     const size = await downloadFile(item.old_url, localPath);
                     console.log(`   📦 Downloaded ${(size / 1048576).toFixed(2)} MB → ${fileName}`);
-                    const result = await uploadFileToHamrahi(accessToken, localPath, folderId, fileName, REFRESH_TOKEN, CONCURRENCY);
+                    const result = await mirrorAndPickUrl(
+                        await uploadFileToHamrahi(accessToken, localPath, folderId, fileName, REFRESH_TOKEN, CONCURRENCY),
+                        localPath,
+                        FOLDER,
+                        fileName,
+                        CONCURRENCY
+                    );
                     publicUrl = result.public_url;
                     fs.rmSync(localPath, { force: true });
                 }

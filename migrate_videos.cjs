@@ -11,6 +11,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const { getAccessToken, resolveFolderPath, uploadFileToHamrahi, findExistingFileInHamrahi } = require('./hamrahi_uploader.cjs');
+const { mirrorAndPickUrl } = require('./host_uploader.cjs');
 
 // Read command-line params
 const args = process.argv.slice(2);
@@ -194,8 +195,9 @@ async function main() {
                 console.log(`   ☁️ Uploading to AbreHamrahi...`);
                 uploadResult = await uploadFileToHamrahi(accessToken, localFilePath, folderId, fileName, REFRESH_TOKEN, 4);
             }
+            uploadResult = await mirrorAndPickUrl(uploadResult, localFilePath, TARGET_FOLDER, fileName, 4);
 
-            console.log(`   🔗 AbreHamrahi Public Link: ${uploadResult.public_url}`);
+            console.log(`   🔗 Public Link: ${uploadResult.public_url}`);
 
             // Update website with new public URL
             console.log(`   💾 Updating video link in website database...`);

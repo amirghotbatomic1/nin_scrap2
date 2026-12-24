@@ -27,6 +27,7 @@ const {
     findExistingFileInHamrahi,
     uploadFileToHamrahi
 } = require('./hamrahi_uploader.cjs');
+const { mirrorAndPickUrl } = require('./host_uploader.cjs');
 
 // Parse CLI flags
 const args = process.argv.slice(2);
@@ -383,12 +384,17 @@ async function main() {
                     console.log(`   📦 Local file ready (${fileSizeStr}) -> Uploading to AbreHamrahi...`);
 
                     // Step 3: Upload to AbreHamrahi Cloud
-                    const uploadResult = await uploadFileToHamrahi(
-                        accessToken,
+                    const uploadResult = await mirrorAndPickUrl(
+                        await uploadFileToHamrahi(
+                            accessToken,
+                            localFilePath,
+                            folderId,
+                            fileName,
+                            REFRESH_TOKEN
+                        ),
                         localFilePath,
-                        folderId,
-                        fileName,
-                        REFRESH_TOKEN
+                        folderPath,
+                        fileName
                     );
 
                     finalPublicUrl = uploadResult.public_url;

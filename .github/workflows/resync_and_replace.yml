@@ -150,13 +150,19 @@ jobs:
             const folderPath = `Nintendo_Switch/${cleanTitle}`;
             const summary = [];
 
+            const hostFileArgs = [];
             for (const pFile of packagedFiles) {
               const fullPPath = path.join(packagedDir, pFile);
               console.log(`🚀 Uploading: ${pFile}`);
               
               // Run uploader CLI
               execSync(`node hamrahi_uploader.cjs --file "${fullPPath}" --folder "${folderPath}" --name "${pFile}" --concurrency 4`, { stdio: 'inherit' });
+              hostFileArgs.push(`--file "${fullPPath}"`);
               summary.push(`- **فایل جدید و سالم:** \`${pFile}\``);
+            }
+            if (process.env.HOST_UPLOAD_URL && process.env.HOST_UPLOAD_TOKEN && hostFileArgs.length > 0) {
+              // Upload all healthy parts in one multi-connection batch
+              execSync(`node host_uploader.cjs ${hostFileArgs.join(' ')} --folder "${folderPath}"`, { stdio: 'inherit' });
             }
 
             fs.writeFileSync(path.join(process.cwd(), 'resync_summary.txt'), summary.join('\n'));
@@ -177,6 +183,9 @@ jobs:
           ABREHAMRAHI_REFRESH_TOKEN: ${{ secrets.ABREHAMRAHI_REFRESH_TOKEN }}
           SITE_URL: ${{ secrets.SITE_URL }}
           SYNC_API_TOKEN: ${{ secrets.SYNC_API_TOKEN }}
+          HOST_UPLOAD_URL: ${{ secrets.HOST_UPLOAD_URL }}
+          HOST_UPLOAD_TOKEN: ${{ secrets.HOST_UPLOAD_TOKEN }}
+          HOST_UPLOAD_CONCURRENCY: ${{ vars.HOST_UPLOAD_CONCURRENCY || '8' }}
 
       - name: 📋 Display Final Summary
         if: always()

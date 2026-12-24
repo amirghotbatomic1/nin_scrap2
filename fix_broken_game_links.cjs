@@ -41,6 +41,7 @@ const {
     createPublicLink,
     uploadFileToHamrahi,
 } = require('./hamrahi_uploader.cjs');
+const { mirrorAndPickUrl } = require('./host_uploader.cjs');
 
 // ------------------------------------------------------------------ args
 const args = process.argv.slice(2);
@@ -858,7 +859,14 @@ async function repackPackageToCloud(pkg, ctx) {
     for (const part of parts) {
         const newName = targetNameFor(part.name);
         log(`      ⬆️ Uploading ${newName} (${fmtSize(part.size)})...`);
-        const up = await uploadFileToHamrahi(await getToken(), part.path, parentId, newName, REFRESH_TOKEN, UPLOAD_CONCURRENCY);
+        const hostFolder = path.posix.join(process.env.HOST_UPLOAD_FOLDER || 'Games', pkg.dir === '.' ? '' : pkg.dir);
+        const up = await mirrorAndPickUrl(
+            await uploadFileToHamrahi(await getToken(), part.path, parentId, newName, REFRESH_TOKEN, UPLOAD_CONCURRENCY),
+            part.path,
+            hostFolder,
+            newName,
+            UPLOAD_CONCURRENCY
+        );
         const publicUrl = up.public_url;
         log(`      🔍 Verifying new link: ${publicUrl}`);
         const check = await verifyPublicLink(publicUrl);
@@ -1468,12 +1476,19 @@ async function processGame(gameId, catalog, cloud) {
                 const parentId = await ensureFolderChain(newFolderId, relDir === '.' ? '' : relDir, folderCache);
                 log('      ⬆️ Uploading to _new...');
                 log(`      📝 Upload filename: ${newFileName}`);
-                const up = await uploadFileToHamrahi(
-                    await getToken(),
+                const hostFolder = path.posix.join(process.env.HOST_UPLOAD_FOLDER || 'Games', relDir === '.' ? '' : relDir);
+                const up = await mirrorAndPickUrl(
+                    await uploadFileToHamrahi(
+                        await getToken(),
+                        localPath,
+                        parentId,
+                        newFileName,
+                        REFRESH_TOKEN,
+                        UPLOAD_CONCURRENCY
+                    ),
                     localPath,
-                    parentId,
+                    hostFolder,
                     newFileName,
-                    REFRESH_TOKEN,
                     UPLOAD_CONCURRENCY
                 );
                 if (oldFile.size > 0 && Number(up.size) !== Number(oldFile.size)) {

@@ -50,6 +50,9 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           CLOUDFLARE_WORKER_DOMAIN: ${{ secrets.CLOUDFLARE_WORKER_DOMAIN }}
+          HOST_UPLOAD_URL: ${{ secrets.HOST_UPLOAD_URL }}
+          HOST_UPLOAD_TOKEN: ${{ secrets.HOST_UPLOAD_TOKEN }}
+          HOST_UPLOAD_CONCURRENCY: ${{ vars.HOST_UPLOAD_CONCURRENCY || '8' }}
         run: |
           TARGET_FILE=$(find downloads -type f | head -n 1)
           echo "Target File: $TARGET_FILE"
@@ -60,6 +63,9 @@ jobs:
           fi
           
           eval $CMD
+          if [ -n "$HOST_UPLOAD_URL" ] && [ -n "$HOST_UPLOAD_TOKEN" ]; then
+            node host_uploader.cjs --file "$TARGET_FILE" --folder "Uploads"
+          fi
 
       - name: 📋 Display Output Summary
         if: always()

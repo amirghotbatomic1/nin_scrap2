@@ -36,6 +36,7 @@ const {
     deleteObjectInHamrahi,
     request
 } = require('./hamrahi_uploader.cjs');
+const { mirrorAndPickUrl } = require('./host_uploader.cjs');
 
 // Parse CLI Flags
 const args = process.argv.slice(2);
@@ -553,12 +554,17 @@ async function main() {
                     finalSizeBytes = st.size;
 
                     console.log(`   ☁️ Uploading to AbreHamrahi ("${versionFolder}")...`);
-                    const uploadResult = await uploadFileToHamrahi(
-                        accessToken,
+                    const uploadResult = await mirrorAndPickUrl(
+                        await uploadFileToHamrahi(
+                            accessToken,
+                            localDest,
+                            versionFolderId,
+                            fileName,
+                            REFRESH_TOKEN
+                        ),
                         localDest,
-                        versionFolderId,
-                        fileName,
-                        REFRESH_TOKEN
+                        versionFolder,
+                        fileName
                     );
 
                     finalLink = uploadResult.public_url;
