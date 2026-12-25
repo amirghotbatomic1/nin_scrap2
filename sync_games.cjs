@@ -890,7 +890,13 @@ async function downloadRomFile(url, destPath) {
         const destFile = path.basename(destPath);
         const userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
         const ariaCmd = `aria2c -x 16 -s 16 -j 1 -k 1M --min-split-size=1M --max-connection-per-server=16 --disk-cache=64M --check-certificate=false --user-agent="${userAgent}" --header="Accept: */*" --retry-wait=3 --file-allocation=none --dir="${destDir}" --out="${destFile}" "${url}"`;
-        execSync(ariaCmd, { stdio: 'inherit' });
+        // Drop proxy env vars: aria2 rejects common proxy formats (e.g. all_proxy=socks5h://...)
+        // and the server downloads directly without a proxy.
+        const ariaEnv = { ...process.env };
+        for (const key of ['all_proxy', 'ALL_PROXY', 'http_proxy', 'HTTP_PROXY', 'https_proxy', 'HTTPS_PROXY', 'ftp_proxy', 'FTP_PROXY']) {
+            delete ariaEnv[key];
+        }
+        execSync(ariaCmd, { stdio: 'inherit', env: ariaEnv });
 
         validateDownloadedRom(destPath);
         const stats = fs.statSync(destPath);

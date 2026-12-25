@@ -58,17 +58,24 @@ function parseSize(value) {
     return Math.floor(num * mult);
 }
 
+// Remove invisible Unicode characters (e.g. U+2028 line separator, NBSP, zero-width)
+// that can sneak into env values when copied from web pages, and which make
+// fetch() fail with "Cannot convert argument to a ByteString".
+function sanitizeEnvValue(value) {
+    return String(value || '').replace(/[^\x21-\x7E]/g, '');
+}
+
 function getApiUrl(options = {}) {
-    return String(options.url || process.env.HOST_UPLOAD_URL || '').trim().replace(/\/+$/, '');
+    return sanitizeEnvValue(options.url || process.env.HOST_UPLOAD_URL || '').replace(/\/+$/, '');
 }
 
 function getToken(options = {}) {
-    return String(
+    return sanitizeEnvValue(
         options.token ||
         process.env.HOST_UPLOAD_TOKEN ||
         process.env.SYNC_API_TOKEN ||
         ''
-    ).trim();
+    );
 }
 
 function isHostUploadEnabled(options = {}) {
@@ -86,6 +93,8 @@ async function apiCall(apiUrl, token, action, {
     body = null,
     timeout = DEFAULT_TIMEOUT,
 } = {}) {
+    apiUrl = sanitizeEnvValue(apiUrl).replace(/\/+$/, '');
+    token = sanitizeEnvValue(token);
     const url = new URL(apiUrl);
     url.searchParams.set('action', action);
     for (const [k, v] of Object.entries(query)) {
@@ -171,6 +180,10 @@ function isMethodBlocked(err) {
     return [401, 403, 405, 501].includes(Number(err && err.status));
 }
 
+function isSessionGone(err) {
+    return Number(err && err.status) === 404 && /session not found/i.test(String(err.message || ''));
+}
+
 async function uploadChunkWithRetries({
     apiUrl, token, uploadId, index, filePath, start, length, method, timeout,
 }) {
@@ -189,6 +202,9 @@ async function uploadChunkWithRetries({
             lastErr = err;
             if (isMethodBlocked(err)) {
                 throw err; // do not retry a blocked HTTP verb; fall back instead
+            }
+            if (isSessionGone(err)) {
+                throw err; // session was removed on the host; the caller restarts the upload
             }
             if (attempt < maxAttempts) {
                 const backoff = Math.min(15000, 800 * Math.pow(2, attempt - 1));
@@ -244,7 +260,9 @@ async function uploadFileToHost(filePath, folder = 'Videos', options = {}) {
 
     const digest = await sha256File(filePath);
     let lastError = null;
+    const MAX_SESSION_RESTARTS = 3;
 
+    for (let restart = 0; restart <= MAX_SESSION_RESTARTS; restart++) {
     for (let m = 0; m < modes.length; m++) {
         const method = modes[m];
         const serverChunkMax = Number((method === 'PUT' ? ping.put_max_chunk_size : ping.max_chunk_size) || 2 * 1024 * 1024);
@@ -350,8 +368,16 @@ async function uploadFileToHost(filePath, folder = 'Videos', options = {}) {
                 console.warn(`   ⚠️ PUT blocked; switching to ${modes[m + 1]}...`);
                 continue;
             }
+            if (isSessionGone(err) && restart < MAX_SESSION_RESTARTS) {
+                await cancelSession();
+                console.warn(`   ⚠️ Host upload session was removed; restarting upload (${restart + 1}/${MAX_SESSION_RESTARTS})...`);
+                await sleep(2000);
+                m = -1; // restart from the first method
+                continue;
+            }
             throw err;
         }
+    }
     }
     throw lastError || new Error('Upload failed');
 }
