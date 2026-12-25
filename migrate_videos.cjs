@@ -10,8 +10,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const { getAccessToken, resolveFolderPath, uploadFileToHamrahi, findExistingFileInHamrahi } = require('./hamrahi_uploader.cjs');
-const { mirrorAndPickUrl } = require('./host_uploader.cjs');
+const { uploadFileToHost, isHostUploadEnabled } = require('./host_uploader.cjs');
 
 // Read command-line params
 const args = process.argv.slice(2);
@@ -26,11 +25,10 @@ for (let i = 0; i < args.length; i++) {
 
 const SITE_URL = (params['site-url'] || process.env.SITE_URL || '').replace(/\/+$/, '');
 const SYNC_API_TOKEN = params['sync-token'] || process.env.SYNC_API_TOKEN || '';
-const REFRESH_TOKEN = params['refresh-token'] || process.env.ABREHAMRAHI_REFRESH_TOKEN;
 const TARGET_FOLDER = params['folder'] || 'Videos';
 
-if (!REFRESH_TOKEN) {
-    console.error('❌ Error: Missing AbreHamrahi Refresh Token. Set ABREHAMRAHI_REFRESH_TOKEN env or pass --refresh-token');
+if (!isHostUploadEnabled()) {
+    console.error('❌ Error: Missing HOST_UPLOAD_URL or HOST_UPLOAD_TOKEN env variable.');
     process.exit(1);
 }
 
@@ -113,19 +111,12 @@ function downloadHttpFile(fileUrl, outputPath) {
 
 async function main() {
     console.log('====================================================');
-    console.log('🎬 Video Migration to AbreHamrahi Cloud');
+    console.log('🎬 Video Migration to FTP/host');
     console.log('====================================================');
     console.log(`🌐 Site URL: ${SITE_URL}`);
     console.log(`📁 Target Cloud Folder: ${TARGET_FOLDER}\n`);
 
-    // 1. Authenticate with AbreHamrahi
-    console.log('🔑 Authenticating with AbreHamrahi...');
-    const accessToken = await getAccessToken(REFRESH_TOKEN);
-    console.log('✅ Authentication successful!');
-
-    console.log(`📂 Resolving or creating folder "${TARGET_FOLDER}" in AbreHamrahi...`);
-    const folderId = await resolveFolderPath(accessToken, TARGET_FOLDER, REFRESH_TOKEN);
-    console.log(`✅ Target folder ready (ID: ${folderId || 'Root'})\n`);
+    console.log(`📂 Target folder on FTP/host: "${TARGET_FOLDER}"\n`);
 
     // 2. Fetch local videos from website
     console.log('📡 Fetching list of local/hosted videos from website...');
@@ -188,14 +179,9 @@ async function main() {
             const fileName = path.basename(localFilePath);
             console.log(`   📦 Video ready for upload (${fileSizeMb} MB): ${fileName}`);
 
-            // Check if file already exists in AbreHamrahi
-            let uploadResult = await findExistingFileInHamrahi(accessToken, folderId, [fileName], REFRESH_TOKEN);
-
-            if (!uploadResult) {
-                console.log(`   ☁️ Uploading to AbreHamrahi...`);
-                uploadResult = await uploadFileToHamrahi(accessToken, localFilePath, folderId, fileName, REFRESH_TOKEN, 4);
-            }
-            uploadResult = await mirrorAndPickUrl(uploadResult, localFilePath, TARGET_FOLDER, fileName, 4);
+            // Upload to FTP/host (server reuses an identical existing file)
+            console.log(`   ☁️ Uploading to FTP/host...`);
+            const uploadResult = await uploadFileToHost(localFilePath, TARGET_FOLDER, { name: fileName, concurrency: 4 });
 
             console.log(`   🔗 Public Link: ${uploadResult.public_url}`);
 

@@ -39,9 +39,8 @@ const {
     request,
     getAccessToken,
     createPublicLink,
-    uploadFileToHamrahi,
 } = require('./hamrahi_uploader.cjs');
-const { mirrorAndPickUrl } = require('./host_uploader.cjs');
+const { uploadFileToHost } = require('./host_uploader.cjs');
 
 // ------------------------------------------------------------------ args
 const args = process.argv.slice(2);
@@ -854,19 +853,15 @@ async function repackPackageToCloud(pkg, ctx) {
     const parts = createProtectedParts(payloadPath, partsDir, pkg.baseName, ZIP_PASSWORD, PART_SIZE_MB);
     log(`      🔒 Repacked into ${parts.length} part(s): ${parts.map(p => fmtSize(p.size)).join(', ')}`);
 
-    const parentId = await ensureFolderChain(newFolderId, pkg.dir === '.' ? '' : pkg.dir, folderCache);
     const uploaded = [];
     for (const part of parts) {
         const newName = targetNameFor(part.name);
         log(`      ⬆️ Uploading ${newName} (${fmtSize(part.size)})...`);
         const hostFolder = path.posix.join(process.env.HOST_UPLOAD_FOLDER || 'Games', pkg.dir === '.' ? '' : pkg.dir);
-        const up = await mirrorAndPickUrl(
-            await uploadFileToHamrahi(await getToken(), part.path, parentId, newName, REFRESH_TOKEN, UPLOAD_CONCURRENCY),
-            part.path,
-            hostFolder,
-            newName,
-            UPLOAD_CONCURRENCY
-        );
+        const up = await uploadFileToHost(part.path, hostFolder, {
+            name: newName,
+            concurrency: UPLOAD_CONCURRENCY,
+        });
         const publicUrl = up.public_url;
         log(`      🔍 Verifying new link: ${publicUrl}`);
         const check = await verifyPublicLink(publicUrl);
@@ -1473,28 +1468,17 @@ async function processGame(gameId, catalog, cloud) {
                     throw new Error(`Downloaded size ${gotSize} != remote size ${oldFile.size}`);
                 }
                 const relDir = path.posix.dirname(oldFile.rel);
-                const parentId = await ensureFolderChain(newFolderId, relDir === '.' ? '' : relDir, folderCache);
-                log('      ⬆️ Uploading to _new...');
+                log('      ⬆️ Uploading to FTP/host...');
                 log(`      📝 Upload filename: ${newFileName}`);
                 const hostFolder = path.posix.join(process.env.HOST_UPLOAD_FOLDER || 'Games', relDir === '.' ? '' : relDir);
-                const up = await mirrorAndPickUrl(
-                    await uploadFileToHamrahi(
-                        await getToken(),
-                        localPath,
-                        parentId,
-                        newFileName,
-                        REFRESH_TOKEN,
-                        UPLOAD_CONCURRENCY
-                    ),
-                    localPath,
-                    hostFolder,
-                    newFileName,
-                    UPLOAD_CONCURRENCY
-                );
-                if (oldFile.size > 0 && Number(up.size) !== Number(oldFile.size)) {
+                const up = await uploadFileToHost(localPath, hostFolder, {
+                    name: newFileName,
+                    concurrency: UPLOAD_CONCURRENCY,
+                });
+                if (oldFile.size > 0 && Number(up.size) && Number(up.size) !== Number(oldFile.size)) {
                     throw new Error(`Uploaded size ${up.size} != original size ${oldFile.size}`);
                 }
-                newObjId = up.id;
+                newObjId = up.id || null;
                 publicUrl = up.public_url;
                 if (!KEEP_TEMP) fs.rmSync(localPath, { force: true });
                 fs.rmSync(`${localPath}.part`, { force: true });

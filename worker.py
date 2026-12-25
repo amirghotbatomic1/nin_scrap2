@@ -13,13 +13,10 @@ import json
 SITE_URL = os.environ.get("SITE_URL", "").rstrip("/")
 SYNC_API_TOKEN = os.environ.get("SYNC_API_TOKEN", "")
 YOUTUBE_COOKIES_DATA = os.environ.get("YOUTUBE_COOKIES", "")
-ABREHAMRAHI_REFRESH_TOKEN = os.environ.get("ABREHAMRAHI_REFRESH_TOKEN", "")
 # Shared-hosting upload API (host-upload-api.php)
 HOST_UPLOAD_URL = os.environ.get("HOST_UPLOAD_URL", "").rstrip("/")
 HOST_UPLOAD_TOKEN = os.environ.get("HOST_UPLOAD_TOKEN", "") or SYNC_API_TOKEN
-HOST_UPLOAD_PRIMARY = os.environ.get("HOST_UPLOAD_PRIMARY", "true").lower() != "false"
-HOST_UPLOAD_ONLY = os.environ.get("HOST_UPLOAD_ONLY", "false").lower() == "true"
-HOST_UPLOAD_REQUIRED = os.environ.get("HOST_UPLOAD_REQUIRED", "false").lower() == "true"
+HOST_UPLOAD_REQUIRED = os.environ.get("HOST_UPLOAD_REQUIRED", "true").lower() != "false"
 
 def get_pending_videos():
     url = f"{SITE_URL}/api/v1/sync/pending-videos"
@@ -105,50 +102,6 @@ def download_video(url, output_dir, cookie_path=None):
                 print("💡 لطفاً مقدار YOUTUBE_COOKIES را در GitHub Secrets با کوکی جدید (از پنجره Incognito) به‌روزرسانی کنید.")
         return None
 
-def upload_to_hamrahi(file_path, folder_name="Videos"):
-    """Upload downloaded video to AbreHamrahi Cloud using hamrahi_uploader.cjs"""
-    if not ABREHAMRAHI_REFRESH_TOKEN:
-        print("❌ خطا: متغیر محیطی ABREHAMRAHI_REFRESH_TOKEN تنظیم نشده است.")
-        return None
-
-    current_dir = os.path.dirname(os.path.abspath(__file__))
-    uploader_script = os.path.join(current_dir, "hamrahi_uploader.cjs")
-
-    if not os.path.exists(uploader_script):
-        print(f"❌ خطا: اسکریپت آپلودر ابر همراهی یافت نشد: {uploader_script}")
-        return None
-
-    file_size_mb = os.path.getsize(file_path) / (1024 * 1024)
-    print(f"☁️ در حال آپلود ویدیو ({file_size_mb:.2f} MB) در پوشه {folder_name} ابر همراهی...")
-
-    try:
-        cmd = [
-            "node",
-            uploader_script,
-            "--refresh-token", ABREHAMRAHI_REFRESH_TOKEN,
-            "--file", file_path,
-            "--folder", folder_name,
-            "--concurrency", "4"
-        ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
-        output = proc.stdout
-
-        # Find public link from uploader output
-        match = re.search(r"Public Link:\s*(https?://[^\s\n]+)", output)
-        if match:
-            public_url = match.group(1).strip()
-            print(f"🔗 لینک مستقیم ابر همراهی دریافت شد: {public_url}")
-            return public_url
-        else:
-            print(f"⚠️ آپلود انجام شد اما لینک پابلیک استخراج نشد. خروجی:\n{output}")
-            return None
-    except subprocess.CalledProcessError as e:
-        print(f"❌ خطای آپلود در ابر همراهی (exit {e.returncode}):\n{e.stderr or e.stdout}")
-        return None
-    except Exception as e:
-        print(f"❌ خطای غیرمنتظره در ارتباط با آپلودر همراهی: {e}")
-        return None
-
 def upload_to_host(file_path, folder_name="Videos"):
     """Upload downloaded video to the shared hosting upload API (chunked)."""
     if not HOST_UPLOAD_URL or not HOST_UPLOAD_TOKEN:
@@ -220,14 +173,16 @@ def save_video_link_to_site(item_type, item_id, public_url):
 
 def main():
     print("========================================")
-    print("🎮 YouTube to AbreHamrahi Sync Worker")
+    print("🎮 YouTube to FTP/Host Sync Worker")
     print("========================================")
 
-    # بررسی توکن‌های آپلود
-    if not ABREHAMRAHI_REFRESH_TOKEN and not HOST_UPLOAD_URL:
-        print("⚠️ هشدار: نه ABREHAMRAHI_REFRESH_TOKEN و نه HOST_UPLOAD_URL تنظیم نشده است.")
-    if HOST_UPLOAD_URL and not HOST_UPLOAD_TOKEN:
-        print("⚠️ هشدار: HOST_UPLOAD_URL تنظیم شده اما HOST_UPLOAD_TOKEN وجود ندارد.")
+    # بررسی توکن آپلود
+    if not HOST_UPLOAD_URL:
+        print("❌ خطا: HOST_UPLOAD_URL تنظیم نشده است.")
+        return
+    if not HOST_UPLOAD_TOKEN:
+        print("❌ خطا: HOST_UPLOAD_TOKEN تنظیم نشده است.")
+        return
 
     # تعیین مسیر کوکی
     cookie_path = None
@@ -273,21 +228,11 @@ def main():
                 # ۱. دانلود ویدیو با استفاده از کوکی
                 downloaded_file = download_video(yt_url, temp_dir, cookie_path)
                 
-                # ۲. آپلود در هاست اشتراکی و/یا ابر همراهی و ثبت لینک در سایت
+                # ۲. آپلود در هاست اشتراکی (FTP) و ثبت لینک در سایت
                 if downloaded_file and os.path.exists(downloaded_file):
-                    host_url = upload_to_host(downloaded_file, folder_name="Videos")
-                    hamrahi_url = (
-                        upload_to_hamrahi(downloaded_file, folder_name="Videos")
-                        if ABREHAMRAHI_REFRESH_TOKEN and not HOST_UPLOAD_ONLY
-                        else None
-                    )
-                    if HOST_UPLOAD_REQUIRED and HOST_UPLOAD_URL and not host_url:
+                    public_url = upload_to_host(downloaded_file, folder_name="Videos")
+                    if HOST_UPLOAD_REQUIRED and not public_url:
                         print("⚠️ آپلود در هاست الزامی است؛ ثبت لینک در سایت انجام نشد.")
-                        public_url = None
-                    elif host_url and (HOST_UPLOAD_PRIMARY or not hamrahi_url):
-                        public_url = host_url
-                    else:
-                        public_url = hamrahi_url
 
                     if public_url:
                         save_video_link_to_site(item_type, item_id, public_url)

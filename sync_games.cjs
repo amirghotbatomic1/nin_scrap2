@@ -32,13 +32,7 @@ const {
     sanitizeFilename
 } = require('./nswpedia_scraper.cjs');
 
-const {
-    getAccessToken,
-    resolveFolderPath,
-    findExistingFileInHamrahi,
-    uploadFileToHamrahi
-} = require('./hamrahi_uploader.cjs');
-const { mirrorAndPickUrl } = require('./host_uploader.cjs');
+const { uploadFileToHost, isHostUploadEnabled } = require('./host_uploader.cjs');
 
 // Parse CLI flags
 const args = process.argv.slice(2);
@@ -57,7 +51,6 @@ if (rawSiteUrl && !rawSiteUrl.startsWith('http://') && !rawSiteUrl.startsWith('h
 }
 const API_BASE_URL = rawSiteUrl.replace(/\/$/, '');
 const SYNC_TOKEN = params['api-token'] || process.env.SYNC_API_TOKEN || '';
-const REFRESH_TOKEN = params['refresh-token'] || process.env.ABREHAMRAHI_REFRESH_TOKEN;
 const DEST_DIR = params['dest-dir'] || path.join(process.cwd(), 'downloads');
 const TARGET_SITE_URL = params['target-site-url'] || params['site-game-url'] || null;
 const SINGLE_URL = params['single-url'] || null;
@@ -935,8 +928,8 @@ async function run() {
     console.log('===============================================================');
     console.log(`🌐 Target Website API: ${API_BASE_URL}`);
 
-    if (!REFRESH_TOKEN) {
-        console.error('❌ Error: Missing ABREHAMRAHI_REFRESH_TOKEN environment variable.');
+    if (!isHostUploadEnabled()) {
+        console.error('❌ Error: Missing HOST_UPLOAD_URL or HOST_UPLOAD_TOKEN environment variable.');
         process.exit(1);
     }
 
@@ -988,10 +981,8 @@ async function run() {
 
     console.log(`✨ Found ${queueItems.length} game(s) to process.\n`);
 
-    // 2. Authenticate with AbreHamrahi
-    console.log('🔑 Authenticating with AbreHamrahi Cloud Storage...');
-    const accessToken = await getAccessToken(REFRESH_TOKEN);
-    console.log('✅ AbreHamrahi authentication successful!\n');
+    // 2. Upload target is the FTP/host upload API
+    console.log(`☁️ Upload target: ${process.env.HOST_UPLOAD_URL}`);
 
     for (const item of queueItems) {
         console.log('---------------------------------------------------------------');
@@ -1348,36 +1339,10 @@ async function run() {
                             await new Promise(r => setTimeout(r, 4000));
                         }
 
-                        console.log(`    🔑 Refreshing AbreHamrahi access token...`);
-                        const currentAccessToken = await getAccessToken(REFRESH_TOKEN);
+                        console.log(`    ☁️ Upload folder: "${targetHamrahiFolder}" (FTP/host)`);
 
-                        console.log(`    ☁️ Resolving AbreHamrahi folder: "${targetHamrahiFolder}"...`);
-                        const folderId = await resolveFolderPath(currentAccessToken, targetHamrahiFolder, REFRESH_TOKEN);
-
-                        // Candidate filenames to check in AbreHamrahi before downloading
-                        const candidateNames = [
-                            baseRarName,
-                            `${cleanBaseName}.part1.rar`,
-                            `${cleanBaseName}.part01.rar`,
-                            `${cleanBaseName}.rar`,
-                            `${cleanBaseName}.zip`,
-                            `${cleanBaseName}.7z.001`,
-                            fileItem.name,
-                            baseRarName.replace(/\.rar$/i, '.nsp'),
-                            baseRarName.replace(/\.rar$/i, '.xci'),
-                            fileItem.name.replace(/\.[a-zA-Z0-9]+$/, '') + '.rar',
-                            `${cleanFolderName(gameData.title)}_${subFolder}.rar`,
-                            `${cleanFolderName(gameData.title)}.rar`
-                        ];
-
-                        // Check if file already exists in AbreHamrahi
-                        let existingCloudFile = null;
-                        if (!FORCE_REUPLOAD) {
-                            console.log(`    🔍 Checking if file already exists on AbreHamrahi Cloud...`);
-                            existingCloudFile = await findExistingFileInHamrahi(currentAccessToken, folderId, candidateNames, REFRESH_TOKEN);
-                        } else {
-                            console.log(`    ⚡ [FORCE RE-UPLOAD] Skipping cloud cache check - will re-download, split into 950MB parts & re-upload.`);
-                        }
+                        // The host upload API reuses an existing file when name + size match
+                        const existingCloudFile = null;
 
                         let fileTypeKey = 'base_game';
                         if (fileItem.type === 'Update') fileTypeKey = 'update';
@@ -1413,10 +1378,10 @@ async function run() {
                                 password: ZIP_PASSWORD,
                                 part_number: 1,
                                 total_parts: 1,
-                                server_name: 'سرور اختصاصی مستقیم ابر همراهی (نیم‌بها)',
+                                server_name: 'سرور اختصاصی مستقیم (FTP)',
                                 download_url: existingCloudFile.public_url,
                                 folder_path: targetHamrahiFolder,
-                                hamrahi_id: existingCloudFile.id,
+                                hamrahi_id: null,
                             });
                             fileSuccess = true;
                             break;
@@ -1613,24 +1578,15 @@ async function run() {
                                 try { fs.rmSync(validRomPath, { recursive: true, force: true }); } catch { }
                             }
 
-                            // Step C: Upload all parts to AbreHamrahi Cloud
+                            // Step C: Upload all parts to the FTP/host upload API
                             for (let pIdx = 0; pIdx < generatedParts.length; pIdx++) {
                                 const part = generatedParts[pIdx];
                                 console.log(`    ☁️ Uploading Part ${part.partNumber}/${part.totalParts}: "${part.name}" (${formatBytes(part.size)})...`);
 
-                                let partUploadResult = null;
-                                if (!FORCE_REUPLOAD) {
-                                    const existingPart = await findExistingFileInHamrahi(currentAccessToken, folderId, [part.name], REFRESH_TOKEN);
-                                    if (existingPart && existingPart.size === part.size) {
-                                        partUploadResult = existingPart;
-                                        console.log(`    ⚡ Reusing existing verified part on cloud: ${part.name}`);
-                                    }
-                                }
-
-                                if (!partUploadResult) {
-                                    partUploadResult = await uploadFileToHamrahi(currentAccessToken, part.path, folderId, part.name, REFRESH_TOKEN);
-                                }
-                                partUploadResult = await mirrorAndPickUrl(partUploadResult, part.path, targetHamrahiFolder, part.name);
+                                const partUploadResult = await uploadFileToHost(part.path, targetHamrahiFolder, {
+                                    name: part.name,
+                                    concurrency: 4,
+                                });
 
                                 if (!partUploadResult || !partUploadResult.public_url || !partUploadResult.public_url.startsWith('http')) {
                                     throw new Error(`Failed to obtain a valid public download link for part: ${part.name}`);
@@ -1654,10 +1610,10 @@ async function run() {
                                     password: ZIP_PASSWORD,
                                     part_number: part.partNumber,
                                     total_parts: part.totalParts,
-                                    server_name: 'سرور اختصاصی مستقیم ابر همراهی (نیم‌بها)',
+                                    server_name: 'سرور اختصاصی مستقیم (FTP)',
                                     download_url: partUploadResult.public_url,
                                     folder_path: targetHamrahiFolder,
-                                    hamrahi_id: partUploadResult.id,
+                                    hamrahi_id: null,
                                 });
 
                                 // Clean up local part file

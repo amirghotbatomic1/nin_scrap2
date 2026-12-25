@@ -28,15 +28,7 @@ const fs = require('fs');
 const path = require('path');
 const { execSync } = require('child_process');
 
-const {
-    getAccessToken,
-    resolveFolderPath,
-    findExistingFileInHamrahi,
-    uploadFileToHamrahi,
-    deleteObjectInHamrahi,
-    request
-} = require('./hamrahi_uploader.cjs');
-const { mirrorAndPickUrl } = require('./host_uploader.cjs');
+const { uploadFileToHost, isHostUploadEnabled } = require('./host_uploader.cjs');
 
 // Parse CLI Flags
 const args = process.argv.slice(2);
@@ -49,7 +41,6 @@ for (let i = 0; i < args.length; i++) {
     }
 }
 
-const REFRESH_TOKEN = params['refresh-token'] || process.env.ABREHAMRAHI_REFRESH_TOKEN;
 const GITHUB_TOKEN = params['github-token'] || process.env.GITHUB_TOKEN || process.env.GH_TOKEN || '';
 const SITE_URL = (params['api-url'] || process.env.SITE_URL || process.env.APP_URL || '').replace(/\/$/, '');
 const SYNC_TOKEN = params['api-token'] || process.env.SYNC_API_TOKEN || '';
@@ -329,66 +320,6 @@ function classifyAssets(assets, targetPlatforms, archPreference = {}) {
 }
 
 /**
- * List all objects (folders and files) inside a folder in AbreHamrahi
- */
-async function listObjectsInFolder(accessToken, folderId, refreshToken = null) {
-    let activeToken = accessToken;
-    const listPath = folderId 
-        ? `/api/v2/flat/list-objects/?parent=${folderId}&page_size=100` 
-        : '/api/v2/flat/list-objects/?page_size=100';
-
-    let res = await request({
-        hostname: 'abrehamrahi.ir',
-        path: listPath,
-        method: 'GET',
-        headers: {
-            'Authorization': `Bearer ${activeToken}`,
-            'Accept': 'application/json'
-        }
-    });
-
-    if ((res.status === 401 || (res.body && res.body.code === 'token_not_valid')) && refreshToken) {
-        activeToken = await getAccessToken(refreshToken);
-        res = await request({
-            hostname: 'abrehamrahi.ir',
-            path: listPath,
-            method: 'GET',
-            headers: {
-                'Authorization': `Bearer ${activeToken}`,
-                'Accept': 'application/json'
-            }
-        });
-    }
-
-    if (res.status === 200 && Array.isArray(res.body.results)) {
-        return res.body.results;
-    }
-    return [];
-}
-
-/**
- * Clean up old version folders or files in AbreHamrahi
- * Preserves the current version folder and removes all previous/outdated version folders.
- */
-async function cleanupOldVersionsInHamrahi(accessToken, baseFolderId, currentVersionClean, refreshToken = null) {
-    try {
-        console.log(`    🧹 Checking for old versions to remove in AbreHamrahi (Current: ${currentVersionClean})...`);
-        const items = await listObjectsInFolder(accessToken, baseFolderId, refreshToken);
-        
-        for (const item of items) {
-            const itemNameClean = item.name.trim();
-            // If it's a version folder and not matching current version, delete it
-            if (item.type === 'folder' && itemNameClean.toLowerCase() !== currentVersionClean.toLowerCase()) {
-                console.log(`    🗑️ Deleting outdated version folder from AbreHamrahi: "${item.name}" (ID: ${item.id})...`);
-                await deleteObjectInHamrahi(accessToken, item.id, refreshToken);
-            }
-        }
-    } catch (err) {
-        console.warn(`    ⚠️ Cleanup warning: ${err.message}`);
-    }
-}
-
-/**
  * High speed downloader using curl / aria2
  */
 async function downloadBinary(url, destPath) {
@@ -483,17 +414,14 @@ async function notifyWebsite(payload) {
  */
 async function main() {
     console.log('===========================================================');
-    console.log('🎮 GitHub/Forgejo Emulator Releases Sync & AbreHamrahi');
+    console.log('🎮 GitHub/Forgejo Emulator Releases Sync & FTP');
     console.log('===========================================================');
 
-    if (!REFRESH_TOKEN) {
-        console.error('❌ Error: Missing ABREHAMRAHI_REFRESH_TOKEN.');
+    if (!isHostUploadEnabled()) {
+        console.error('❌ Error: Missing HOST_UPLOAD_URL or HOST_UPLOAD_TOKEN.');
         process.exit(1);
     }
-
-    console.log('🔑 Authenticating with AbreHamrahi Cloud...');
-    let accessToken = await getAccessToken(REFRESH_TOKEN);
-    console.log('✅ Authenticated successfully.\n');
+    console.log(`☁️ Upload target: ${process.env.HOST_UPLOAD_URL}\n`);
 
     const summaryReport = [];
 
@@ -521,14 +449,10 @@ async function main() {
         // Clean version tag for folder name (e.g. "v1.2.3" -> "v1.2.3")
         const versionClean = (release.tag || 'latest').trim().replace(/[^a-zA-Z0-9.\-_]/g, '_');
         const baseFolder = `Nintendo_Switch/Emulators/${emu.name.replace(/[^a-zA-Z0-9_\-]/g, '_')}`;
-        
-        console.log(`   🗂️ Resolving base folder: "${baseFolder}"...`);
-        const baseFolderId = await resolveFolderPath(accessToken, baseFolder, REFRESH_TOKEN);
 
         // Subfolder naming format requested: version included in folder name
         const versionFolder = `${baseFolder}/${versionClean}`;
-        console.log(`   🗂️ Resolving versioned folder: "${versionFolder}"...`);
-        const versionFolderId = await resolveFolderPath(accessToken, versionFolder, REFRESH_TOKEN);
+        console.log(`   🗂️ Upload folder: "${versionFolder}" (FTP/host)`);
 
         for (const item of matchedAssets) {
             const { platform, arch, asset } = item;
@@ -536,46 +460,29 @@ async function main() {
             const downloadUrl = asset.download_url;
             console.log(`\n   🎯 [${platform.toUpperCase()} - ${arch}] Asset: ${fileName} (${formatBytes(asset.size)})`);
 
-            // Check if already uploaded in the versioned folder
-            const existingFile = await findExistingFileInHamrahi(accessToken, versionFolderId, [fileName], REFRESH_TOKEN);
             let finalLink = null;
             let finalSizeBytes = asset.size;
 
-            if (existingFile && existingFile.size > 1024) {
-                console.log(`   ⚡ [CACHE HIT] File already exists on AbreHamrahi: ${existingFile.public_url}`);
-                finalLink = existingFile.public_url;
-                finalSizeBytes = existingFile.size;
-            } else {
-                // Download and Upload
-                const localDest = path.join(DEST_DIR, fileName);
-                try {
-                    await downloadBinary(downloadUrl, localDest);
-                    const st = fs.statSync(localDest);
-                    finalSizeBytes = st.size;
+            // Download and Upload (the host API reuses an identical existing file)
+            const localDest = path.join(DEST_DIR, fileName);
+            try {
+                await downloadBinary(downloadUrl, localDest);
+                const st = fs.statSync(localDest);
+                finalSizeBytes = st.size;
 
-                    console.log(`   ☁️ Uploading to AbreHamrahi ("${versionFolder}")...`);
-                    const uploadResult = await mirrorAndPickUrl(
-                        await uploadFileToHamrahi(
-                            accessToken,
-                            localDest,
-                            versionFolderId,
-                            fileName,
-                            REFRESH_TOKEN
-                        ),
-                        localDest,
-                        versionFolder,
-                        fileName
-                    );
+                console.log(`   ☁️ Uploading to FTP/host ("${versionFolder}")...`);
+                const uploadResult = await uploadFileToHost(localDest, versionFolder, {
+                    name: fileName,
+                });
 
-                    finalLink = uploadResult.public_url;
-                    console.log(`   🎉 Upload complete: ${finalLink}`);
-                } catch (err) {
-                    console.error(`   ❌ Failed to download or upload ${fileName}: ${err.message}`);
-                    continue;
-                } finally {
-                    if (fs.existsSync(localDest)) {
-                        try { fs.unlinkSync(localDest); } catch {}
-                    }
+                finalLink = uploadResult.public_url;
+                console.log(`   🎉 Upload complete: ${finalLink}`);
+            } catch (err) {
+                console.error(`   ❌ Failed to download or upload ${fileName}: ${err.message}`);
+                continue;
+            } finally {
+                if (fs.existsSync(localDest)) {
+                    try { fs.unlinkSync(localDest); } catch {}
                 }
             }
 
@@ -604,8 +511,6 @@ async function main() {
             } catch {}
         }
 
-        // Clean up previous versions from AbreHamrahi
-        await cleanupOldVersionsInHamrahi(accessToken, baseFolderId, versionClean, REFRESH_TOKEN);
     }
 
     console.log('\n===========================================================');
@@ -629,7 +534,7 @@ async function main() {
         for (const item of summaryReport) {
             md += `| **${item.emulator}** | \`${item.version}\` | \`${item.platform}\` | ${item.fileName} | ${item.size} | [دانلود](${item.url}) |\n`;
         }
-        md += `\n*ورژن‌های قبلی شبیه‌سازها در ابر همراهی با موفقیت حذف شدند.*\n`;
+        md += `\n*فایل‌ها روی سرور FTP/هاست آپلود شدند.*\n`;
         fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md);
     }
 }

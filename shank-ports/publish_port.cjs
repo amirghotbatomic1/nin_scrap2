@@ -5,7 +5,7 @@
  *   1. IGN data for the game (summary, developer, publisher, release date, genres, cover,
  *      screenshots, trailer) — Steam's public API fills in screenshots/trailer if IGN has none
  *   2. the built NSP is packed into password-protected RAR parts (950 MB each, .partN.rar)
- *   3. every part is uploaded to AbreHamrahi Cloud (Nintendo_Switch/<Game>/Base_Game/)
+ *   3. every part is uploaded to the FTP/host upload API (Nintendo_Switch/<Game>/Base_Game/)
  *   4. metadata + public links are sent to the site API (/api/v1/games/queue/complete),
  *      which creates the game page (new games go to the AI writer as ready_for_ai)
  *
@@ -33,33 +33,8 @@ const {
     writeResult,
 } = require('./shank_ports_common.cjs');
 
-// hamrahi_uploader.cjs sits next to sync_games.cjs: in scripts/youtube-downloader/ here, or in the
+// host_uploader.cjs sits next to sync_games.cjs: in scripts/youtube-downloader/ here, or in the
 // repository root when these scripts are copied into a flat worker repository.
-function loadUploader() {
-    const candidates = [
-        '../hamrahi_uploader.cjs',
-        './hamrahi_uploader.cjs',
-        '../../hamrahi_uploader.cjs',
-        path.join(process.cwd(), 'hamrahi_uploader.cjs'),
-        path.join(process.cwd(), 'scripts', 'youtube-downloader', 'hamrahi_uploader.cjs'),
-    ];
-    for (const candidate of candidates) {
-        try {
-            return require(candidate);
-        } catch (e) {
-            if (!/Cannot find module/.test(e.message)) throw e;
-        }
-    }
-    throw new Error('hamrahi_uploader.cjs was not found next to the scripts (keep it beside sync_games.cjs).');
-}
-
-const {
-    getAccessToken,
-    resolveFolderPath,
-    findExistingFileInHamrahi,
-    uploadFileToHamrahi,
-} = loadUploader();
-
 function loadHostUploader() {
     const candidates = [
         '../host_uploader.cjs',
@@ -78,6 +53,10 @@ function loadHostUploader() {
     return null;
 }
 const hostUploader = loadHostUploader();
+if (!hostUploader) {
+    throw new Error('host_uploader.cjs was not found next to the scripts (keep it beside sync_games.cjs).');
+}
+const { uploadFileToHost, isHostUploadEnabled } = hostUploader;
 
 // ------------------------------------------------------------------ IGN
 
@@ -400,11 +379,11 @@ function createProtectedParts(sourceFilePath, destDir, baseName, password, split
 // ------------------------------------------------------------------ trailer + screenshots
 
 /**
- * The trailer and the screenshots are downloaded and kept on AbreHamrahi in their own folder for
- * this game (Videos/<Title>, Screenshots/<Title>); the page then shows our own copies instead of
- * IGN/Steam links. Anything that fails keeps its original link.
+ * The trailer and the screenshots are downloaded and kept on the FTP/host upload API in their own
+ * folder for this game (Videos/<Title>, Screenshots/<Title>); the page then shows our own copies
+ * instead of IGN/Steam links. Anything that fails keeps its original link.
  */
-async function storeMedia(accessToken, refreshToken, outDir, cfg, scrapedData, { dryRun = false } = {}) {
+async function storeMedia(outDir, cfg, scrapedData, { dryRun = false } = {}) {
     const mediaDir = ensureDir(path.join(outDir, 'media'));
     const slug = sanitizeFilename(cfg.title).replace(/\s+/g, '_');
     const titleFolder = cleanFolderName(cfg.title);
@@ -421,12 +400,10 @@ async function storeMedia(accessToken, refreshToken, outDir, cfg, scrapedData, {
                 console.warn('       ⚠️ trailer is over 250 MB, keeping the original link');
             } else {
                 const folderPath = `Videos/${titleFolder}`;
-                const folderId = await resolveFolderPath(accessToken, folderPath, refreshToken);
-                let up = await uploadFileToHamrahi(accessToken, trailerFile, folderId, path.basename(trailerFile), refreshToken);
-                if (hostUploader) up = await hostUploader.mirrorAndPickUrl(up, trailerFile, folderPath, path.basename(trailerFile));
+                const up = await uploadFileToHost(trailerFile, folderPath, { name: path.basename(trailerFile) });
                 if (up?.public_url) {
                     scrapedData.local_trailer_url = up.public_url;
-                    console.log(`       ✅ trailer stored in AbreHamrahi/${folderPath}`);
+                    console.log(`       ✅ trailer stored on FTP/host: ${folderPath}`);
                 }
             }
             fs.rmSync(trailerFile, { force: true });
@@ -447,9 +424,7 @@ async function storeMedia(accessToken, refreshToken, outDir, cfg, scrapedData, {
                 stored.push(url);
             } else {
                 const folderPath = `Screenshots/${titleFolder}`;
-                const folderId = await resolveFolderPath(accessToken, folderPath, refreshToken);
-                let up = await uploadFileToHamrahi(accessToken, file, folderId, path.basename(file), refreshToken);
-                if (hostUploader) up = await hostUploader.mirrorAndPickUrl(up, file, folderPath, path.basename(file));
+                const up = await uploadFileToHost(file, folderPath, { name: path.basename(file) });
                 stored.push(up?.public_url || url);
             }
             fs.rmSync(file, { force: true });
@@ -461,7 +436,7 @@ async function storeMedia(accessToken, refreshToken, outDir, cfg, scrapedData, {
     if (stored.length) {
         scrapedData.screenshots = stored;
         scrapedData.banner_image = stored[0];
-        console.log(`    🖼️  ${stored.length} screenshot(s) kept for ${cfg.title} (${dryRun ? 'dry run' : `AbreHamrahi/Screenshots/${titleFolder}`})`);
+        console.log(`    🖼️  ${stored.length} screenshot(s) kept for ${cfg.title} (${dryRun ? 'dry run' : `FTP/Screenshots/${titleFolder}`})`);
     }
     return scrapedData;
 }
@@ -480,14 +455,13 @@ async function run() {
     if (!siteUrlRaw) throw new Error('SITE_URL is not set.');
     const apiBaseUrl = (siteUrlRaw.startsWith('http') ? siteUrlRaw : `https://${siteUrlRaw}`).replace(/\/$/, '');
     const syncToken = params['api-token'] || process.env.SYNC_API_TOKEN || '';
-    const refreshToken = params['refresh-token'] || process.env.ABREHAMRAHI_REFRESH_TOKEN;
     const password = params.password || params['zip-password'] || process.env.ZIP_PASSWORD || '';
     const partSizeMb = parseInt(params['part-size-mb'] || '950', 10) || 950;
     const platform = params.platform || 'Nintendo Switch';
     const targetSiteUrl = params['target-site-url'] || null;
     const force = params.force === true || process.env.FORCE_REUPLOAD === 'true';
 
-    if (!refreshToken) throw new Error('ABREHAMRAHI_REFRESH_TOKEN is not set.');
+    if (!isHostUploadEnabled()) throw new Error('HOST_UPLOAD_URL / HOST_UPLOAD_TOKEN are not set.');
 
     // The NSP arrives either as a local file (artifact) or as a download URL
     if ((!nspPath || !fs.existsSync(nspPath)) && nspUrl) {
@@ -546,11 +520,8 @@ async function run() {
 
     console.log(`    🖼️  Cover: ${scrapedData.cover_image ? 'ok' : 'missing'} | Screenshots: ${screenshots.length} | Trailer: ${scrapedData.trailer_url ? 'yes' : 'no'}`);
 
-    console.log('    ☁️ Authenticating with AbreHamrahi Cloud...');
-    const accessToken = await getAccessToken(refreshToken);
-
-    // the trailer and the screenshots of this game, stored in their own folders there
-    await storeMedia(accessToken, refreshToken, outDir, cfg, scrapedData, {
+    // the trailer and the screenshots of this game, stored in their own folders on the FTP host
+    await storeMedia(outDir, cfg, scrapedData, {
         dryRun: params['dry-run-media'] === true || params['dry-run-media'] === 'true',
     });
 
@@ -564,27 +535,15 @@ async function run() {
         partSizeMb
     );
 
-    // 3. upload to AbreHamrahi
-    console.log('    ☁️ Uploading to AbreHamrahi Cloud...');
+    // 3. upload to FTP/host
+    console.log('    ☁️ Uploading to FTP/host...');
     const platformFolder = platform === 'Homebrew' ? 'Homebrew' : platform === 'Nintendo Switch 2' ? 'Nintendo_Switch_2' : 'Nintendo_Switch';
     const folderPath = `${platformFolder}/${cleanFolderName(title)}/Base_Game`;
-    const folderId = await resolveFolderPath(accessToken, folderPath, refreshToken);
 
     const uploadedFiles = [];
     for (const part of parts) {
         console.log(`    ☁️ Part ${part.partNumber}/${part.totalParts}: ${part.name} (${formatBytes(part.size)})`);
-        let uploaded = null;
-        if (!force) {
-            const existing = await findExistingFileInHamrahi(accessToken, folderId, [part.name], refreshToken);
-            if (existing && existing.size === part.size) {
-                uploaded = existing;
-                console.log(`       ⚡ Reusing the part already on the cloud`);
-            }
-        }
-        if (!uploaded) uploaded = await uploadFileToHamrahi(accessToken, part.path, folderId, part.name, refreshToken);
-        if (hostUploader) {
-            uploaded = await hostUploader.mirrorAndPickUrl(uploaded, part.path, folderPath, part.name);
-        }
+        const uploaded = await uploadFileToHost(part.path, folderPath, { name: part.name });
         if (!uploaded?.public_url || !String(uploaded.public_url).startsWith('http')) {
             throw new Error(`No public link came back for part ${part.name}`);
         }
@@ -604,10 +563,10 @@ async function run() {
             password,
             part_number: part.partNumber,
             total_parts: part.totalParts,
-            server_name: 'سرور اختصاصی مستقیم ابر همراهی (نیم‌بها)',
+            server_name: 'سرور اختصاصی مستقیم (FTP)',
             download_url: uploaded.public_url,
             folder_path: folderPath,
-            hamrahi_id: uploaded.id,
+            hamrahi_id: null,
         });
     }
 

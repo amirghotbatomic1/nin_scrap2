@@ -5,13 +5,12 @@
  * 
  * Flow:
  * 1. Fetches current Switch emulators and releases from website API (/api/v1/emulators/sync/list).
- * 2. Authenticates with AbreHamrahi Cloud Storage using REFRESH_TOKEN.
- * 3. Resolves/creates target folders: Nintendo_Switch/Emulators/<Emulator_Name>/
- * 4. Checks if the file is already uploaded to AbreHamrahi (Instant Cache Hit).
- * 5. If not uploaded: Downloads the official binary via high-speed aria2 / stream download.
- * 6. Uploads the file to AbreHamrahi in parallel chunks.
- * 7. Obtains the direct public download link from AbreHamrahi (Domestic / Half-price Iran CDN).
- * 8. Updates the website database (/api/v1/emulators/sync/save-release) with the AbreHamrahi link!
+ * 2. Uses the FTP/host upload API (HOST_UPLOAD_URL + HOST_UPLOAD_TOKEN).
+ * 3. Target folders: Nintendo_Switch/Emulators/<Emulator_Name>/
+ * 4. Downloads the official binary via high-speed curl / aria2 / stream download.
+ * 5. Uploads the file to the FTP/host API in parallel chunks (identical files are reused).
+ * 6. Obtains the direct public download link from the FTP/host upload API.
+ * 7. Updates the website database (/api/v1/emulators/sync/save-release) with the new link!
  * 9. Cleans up local disk space.
  */
 
@@ -21,13 +20,7 @@ const fs = require('fs');
 const path = require('path');
 const { execSync } = require('child_process');
 
-const {
-    getAccessToken,
-    resolveFolderPath,
-    findExistingFileInHamrahi,
-    uploadFileToHamrahi
-} = require('./hamrahi_uploader.cjs');
-const { mirrorAndPickUrl } = require('./host_uploader.cjs');
+const { uploadFileToHost, isHostUploadEnabled } = require('./host_uploader.cjs');
 
 // Parse CLI flags
 const args = process.argv.slice(2);
@@ -42,7 +35,6 @@ for (let i = 0; i < args.length; i++) {
 
 const API_BASE_URL = (params['api-url'] || process.env.SITE_URL || process.env.APP_URL || '').replace(/\/$/, '');
 const SYNC_TOKEN = params['api-token'] || process.env.SYNC_API_TOKEN || '';
-const REFRESH_TOKEN = params['refresh-token'] || process.env.ABREHAMRAHI_REFRESH_TOKEN;
 const DEST_DIR = params['dest-dir'] || path.join(process.cwd(), 'downloads_emulators');
 const SINGLE_SLUG = params['single-slug'] || null;
 
@@ -227,17 +219,13 @@ async function main() {
     console.log('🎮 Nintendo Switch Emulators to AbreHamrahi Sync');
     console.log('===========================================================');
 
-    if (!REFRESH_TOKEN) {
-        console.error('❌ Error: Missing ABREHAMRAHI_REFRESH_TOKEN. Set env variable or pass --refresh-token');
+    if (!isHostUploadEnabled()) {
+        console.error('❌ Error: Missing HOST_UPLOAD_URL or HOST_UPLOAD_TOKEN environment variable.');
         process.exit(1);
     }
 
     console.log(`🌐 Website URL: ${API_BASE_URL}`);
-
-    // 1. Authenticate with AbreHamrahi
-    console.log('🔑 Authenticating with AbreHamrahi Cloud...');
-    const accessToken = await getAccessToken(REFRESH_TOKEN);
-    console.log('✅ AbreHamrahi authenticated successfully.');
+    console.log(`☁️ Upload target: ${process.env.HOST_UPLOAD_URL}`);
 
     // 2. Fetch active emulators list from site
     console.log('📡 Fetching emulators list from website API...');
@@ -322,8 +310,7 @@ async function main() {
         console.log(`-----------------------------------------------------------`);
 
         const folderPath = `Nintendo_Switch/Emulators/${emu.name.replace(/[^a-zA-Z0-9_\-]/g, '_')}`;
-        console.log(`📂 Resolving AbreHamrahi folder: "${folderPath}"...`);
-        const folderId = await resolveFolderPath(accessToken, folderPath, REFRESH_TOKEN);
+        console.log(`📂 Upload folder: "${folderPath}" (FTP/host)`);
 
         const releases = (emu.releases && emu.releases.length > 0) ? emu.releases : (DEFAULT_RELEASES_BY_SLUG[emu.slug] || []);
 
@@ -336,25 +323,13 @@ async function main() {
 
             console.log(`\n   📦 Target: ${fileName} [${platform} - ${arch}]`);
 
-            // Check if existing file is already on AbreHamrahi
+            // Upload target is the FTP/host API
             let finalPublicUrl = null;
             let fileSizeStr = rel.file_size;
             let fileSizeBytes = null;
 
-            // Step 1: Check cache in AbreHamrahi folder
-            const existingInHamrahi = await findExistingFileInHamrahi(accessToken, folderId, [fileName], REFRESH_TOKEN);
-
-            if (existingInHamrahi && (fileName.includes('keys') || existingInHamrahi.size >= 1048576)) {
-                console.log(`   ⚡ [CACHE HIT] Valid file already exists in AbreHamrahi! (${formatBytes(existingInHamrahi.size)})`);
-                finalPublicUrl = existingInHamrahi.public_url;
-                fileSizeBytes = existingInHamrahi.size;
-                fileSizeStr = formatBytes(fileSizeBytes);
-            } else {
-                if (existingInHamrahi) {
-                    console.log(`   ⚠️ Existing file in AbreHamrahi is corrupted/invalid size (${formatBytes(existingInHamrahi.size)}). Overwriting with clean binary...`);
-                }
-
-                // Step 2: Download the file locally using verified OFFICIAL_FALLBACK_URLS
+            {
+                // Download the file locally using verified OFFICIAL_FALLBACK_URLS
                 const localFilePath = path.join(DEST_DIR, fileName);
 
                 let downloadSourceUrl = OFFICIAL_FALLBACK_URLS[fileName] || currentUrl;
@@ -381,24 +356,17 @@ async function main() {
                         throw new Error(`Downloaded file "${fileName}" is invalid/corrupted size (${fileSizeStr}). Expected full binary archive, got HTML error page.`);
                     }
 
-                    console.log(`   📦 Local file ready (${fileSizeStr}) -> Uploading to AbreHamrahi...`);
+                    console.log(`   📦 Local file ready (${fileSizeStr}) -> Uploading to FTP/host...`);
 
-                    // Step 3: Upload to AbreHamrahi Cloud
-                    const uploadResult = await mirrorAndPickUrl(
-                        await uploadFileToHamrahi(
-                            accessToken,
-                            localFilePath,
-                            folderId,
-                            fileName,
-                            REFRESH_TOKEN
-                        ),
-                        localFilePath,
-                        folderPath,
-                        fileName
-                    );
+                    // Upload to FTP/host API (server reuses an identical existing file)
+                    const uploadResult = await uploadFileToHost(localFilePath, folderPath, {
+                        name: fileName,
+                    });
 
                     finalPublicUrl = uploadResult.public_url;
-                    console.log(`   🎉 Uploaded successfully to AbreHamrahi!`);
+                    fileSizeBytes = uploadResult.size || fileSizeBytes;
+                    fileSizeStr = formatBytes(fileSizeBytes);
+                    console.log(`   🎉 Uploaded successfully to FTP/host!`);
                 } catch (upErr) {
                     console.error(`   ❌ Failed processing ${fileName}: ${upErr.message}`);
                     continue;
@@ -410,7 +378,7 @@ async function main() {
                 }
             }
 
-            console.log(`   🔗 AbreHamrahi Public Link: ${finalPublicUrl}`);
+            console.log(`   🔗 FTP/host public link: ${finalPublicUrl}`);
 
             // Step 4: Save link to website database
             console.log(`   💾 Updating release link in website database...`);
@@ -427,7 +395,7 @@ async function main() {
                 });
 
                 if (saveRes.status === 200) {
-                    console.log(`   ✅ Database updated: ${emu.name} [${platform}] is now pointing to AbreHamrahi!`);
+                    console.log(`   ✅ Database updated: ${emu.name} [${platform}] is now pointing to FTP/host!`);
                     summaryResults.push({
                         emulator: emu.name,
                         platform: platform,
@@ -445,7 +413,7 @@ async function main() {
     }
 
     console.log('\n===========================================================');
-    console.log('🎉 ALL SWITCH EMULATORS SYNCED TO ABREHAMRAHI!');
+    console.log('🎉 ALL SWITCH EMULATORS SYNCED TO FTP/HOST!');
     console.log('===========================================================');
     console.table(summaryResults.map(r => ({
         'شبیه‌ساز': r.emulator,

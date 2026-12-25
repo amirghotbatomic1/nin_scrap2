@@ -2,12 +2,12 @@
 
 /**
  * Move videos that still live on the current download host (e.g. ninten2dl.ir)
- * to AbreHamrahi (eshterak.cloud) and update every link in the website DB.
+ * to the FTP/host upload API and update every link in the website DB.
  *
  * Used by .github/workflows/migrate_host_videos_to_hamrahi.yml
  *
  * Required env (or CLI flags):
- *   SITE_URL, SYNC_API_TOKEN, ABREHAMRAHI_REFRESH_TOKEN
+ *   SITE_URL, SYNC_API_TOKEN, HOST_UPLOAD_URL, HOST_UPLOAD_TOKEN
  *
  * Example:
  *   node migrate_host_videos.cjs --host ninten2dl.ir --folder Videos --limit 50 --dry-run
@@ -18,13 +18,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const {
-    getAccessToken,
-    resolveFolderPath,
-    uploadFileToHamrahi,
-    findExistingFileInHamrahi
-} = require('./hamrahi_uploader.cjs');
-const { mirrorAndPickUrl } = require('./host_uploader.cjs');
+const { uploadFileToHost, isHostUploadEnabled } = require('./host_uploader.cjs');
 
 // ------------------------------------------------------------------ config
 const args = process.argv.slice(2);
@@ -47,7 +41,6 @@ function boolParam(name, defaultValue) {
 
 const SITE_URL = (params['site-url'] || process.env.SITE_URL || '').replace(/\/+$/, '');
 const SYNC_API_TOKEN = params['sync-token'] || process.env.SYNC_API_TOKEN || '';
-const REFRESH_TOKEN = params['refresh-token'] || process.env.ABREHAMRAHI_REFRESH_TOKEN || '';
 const HOST = (params.host || process.env.MIGRATE_VIDEO_HOST || 'ninten2dl.ir').trim().toLowerCase();
 const FOLDER = params.folder || process.env.MIGRATE_VIDEO_FOLDER || 'Videos';
 const LIMIT = Math.max(0, parseInt(params.limit || process.env.MIGRATE_VIDEO_LIMIT || '0', 10) || 0);
@@ -55,8 +48,12 @@ const TYPES = (params.types || process.env.MIGRATE_VIDEO_TYPES || '').trim();
 const CONCURRENCY = Math.max(1, Math.min(parseInt(params.concurrency || '4', 10) || 4, 16));
 const DRY_RUN = boolParam('dry-run', false);
 
-if (!SITE_URL || !SYNC_API_TOKEN || !REFRESH_TOKEN) {
-    console.error('❌ Missing configuration. SITE_URL, SYNC_API_TOKEN and ABREHAMRAHI_REFRESH_TOKEN are required.');
+if (!SITE_URL || !SYNC_API_TOKEN) {
+    console.error('❌ Missing configuration. SITE_URL and SYNC_API_TOKEN are required.');
+    process.exit(1);
+}
+if (!DRY_RUN && !isHostUploadEnabled()) {
+    console.error('❌ Missing configuration. HOST_UPLOAD_URL and HOST_UPLOAD_TOKEN are required.');
     process.exit(1);
 }
 
@@ -199,7 +196,7 @@ function safeFileName(url, type, id) {
 // -------------------------------------------------------------------- main
 async function main() {
     console.log('============================================================');
-    console.log('🎬 Host → AbreHamrahi Video Migration');
+    console.log('🎬 Host → FTP/host Video Migration');
     console.log('============================================================');
     console.log(`🌐 Site:          ${SITE_URL}`);
     console.log(`🎯 Source host:   ${HOST}`);
@@ -208,14 +205,8 @@ async function main() {
     console.log(`🔢 Limit:         ${LIMIT || 'all'}`);
     if (TYPES) console.log(`🏷️  Types:         ${TYPES}`);
 
-    let accessToken = null;
-    let folderId = null;
     if (!DRY_RUN) {
-        console.log('\n🔑 Authenticating with AbreHamrahi...');
-        accessToken = await getAccessToken(REFRESH_TOKEN);
-        console.log(`📂 Resolving folder "${FOLDER}"...`);
-        folderId = await resolveFolderPath(accessToken, FOLDER, REFRESH_TOKEN);
-        console.log(`✅ Folder ready (ID: ${folderId || 'Root'})`);
+        console.log(`\n📂 Upload folder on FTP/host: "${FOLDER}"`);
     }
 
     // Ask the site for every URL still pointing at the old download host.
@@ -230,7 +221,7 @@ async function main() {
     const videos = listRes.data.data;
     console.log(`📋 Found ${videos.length} video reference(s)${listRes.data.truncated ? ' (truncated to limit)' : ''}.\n`);
     if (videos.length === 0) {
-        console.log('🎉 Nothing to migrate — all videos already point to AbreHamrahi.');
+        console.log('🎉 Nothing to migrate — all videos already point to FTP/host.');
         return;
     }
 
@@ -258,27 +249,16 @@ async function main() {
 
             if (!publicUrl) {
                 const fileName = safeFileName(item.old_url, item.type, item.id);
-
-                // Reuse the same file if a previous run already uploaded it.
-                const cached = await findExistingFileInHamrahi(accessToken, folderId, [fileName], REFRESH_TOKEN);
-                if (cached) {
-                    publicUrl = cached.public_url;
-                    summary.reused++;
-                } else {
-                    const localPath = path.join(tempDir, `${i}_${fileName}`);
-                    console.log(`   ⬇️ Downloading from ${HOST}...`);
-                    const size = await downloadFile(item.old_url, localPath);
-                    console.log(`   📦 Downloaded ${(size / 1048576).toFixed(2)} MB → ${fileName}`);
-                    const result = await mirrorAndPickUrl(
-                        await uploadFileToHamrahi(accessToken, localPath, folderId, fileName, REFRESH_TOKEN, CONCURRENCY),
-                        localPath,
-                        FOLDER,
-                        fileName,
-                        CONCURRENCY
-                    );
-                    publicUrl = result.public_url;
-                    fs.rmSync(localPath, { force: true });
-                }
+                const localPath = path.join(tempDir, `${i}_${fileName}`);
+                console.log(`   ⬇️ Downloading from ${HOST}...`);
+                const size = await downloadFile(item.old_url, localPath);
+                console.log(`   📦 Downloaded ${(size / 1048576).toFixed(2)} MB → ${fileName}`);
+                const result = await uploadFileToHost(localPath, FOLDER, {
+                    name: fileName,
+                    concurrency: CONCURRENCY,
+                });
+                publicUrl = result.public_url;
+                fs.rmSync(localPath, { force: true });
                 uploadedUrls.set(item.old_url, publicUrl);
             } else {
                 console.log(`   ⚡ This video was already uploaded in this run; reusing its link.`);
@@ -320,7 +300,7 @@ async function main() {
 
     if (process.env.GITHUB_STEP_SUMMARY) {
         const lines = [
-            `### 🎬 Host → AbreHamrahi video migration (${HOST})\n`,
+            `### 🎬 Host → FTP/host video migration (${HOST})\n`,
             `- Migrated links: **${summary.migrated}**`,
             `- Reused cloud copies: **${summary.reused}**`,
             `- Dry-run skipped: **${summary.skipped}**`,
