@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 /**
- * 🎮 Auto Emulator Releases Downloader & AbreHamrahi Cloud Sync
+ * 🎮 Auto Emulator Releases Downloader & Direct Host Sync
  * 
  * Target Emulators:
  *  - Lichii (https://github.com/zortos293/Lichii/releases) -> Windows (x64), Linux (.AppImage), macOS (arm64)
@@ -16,9 +16,9 @@
  * Features:
  *  1. Checks latest releases daily via GitHub / Forgejo APIs.
  *  2. Identifies matching OS binaries (Windows 64-bit, Linux AppImage, macOS ARM64, Android APK).
- *  3. In AbreHamrahi, creates folders categorized with the version name:
+ *  3. On the direct host, creates folders categorized with the version name:
  *     e.g. Nintendo_Switch/Emulators/<Emulator_Name>/<Version>/<Platform>/
- *  4. Cleans up older version folders/files in AbreHamrahi when a new version is detected and uploaded.
+ *  4. Cleans up older version files on the host when a new version is detected and uploaded.
  *  5. Automatically saves new release links to website database if configured.
  */
 

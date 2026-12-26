@@ -9,9 +9,9 @@
  * 3. Downloads Base Game, Updates, DLCs via high-speed pipeline (aria2 / stream)
  * 4. Validates downloaded file (rejects HTML/403 error pages)
  * 5. Packages & splits into 2GB password-protected parts (.part1.rar, .part2.rar) if > 2GB
- * 6. Uploads all parts to AbreHamrahi Cloud with structured folders (Nintendo_Switch/<Game_Title>/...)
+ * 6. Uploads all parts to the direct download host (ninten2dl.ir) with structured folders (Nintendo_Switch/<Game_Title>/...)
  * 7. Cleans up local files to preserve runner disk space
- * 8. Sends public Hamrahi links and part metadata back to website API (/api/v1/games/queue/complete)
+ * 8. Sends public host links and part metadata back to website API (/api/v1/games/queue/complete)
  */
 
 const https = require('https');
@@ -63,7 +63,7 @@ const DIRECT_UPDATE_URL = params['direct-update-url'] || null;
 const DIRECT_DLC_URL = params['direct-dlc-url'] || null;
 const SYSTEM_PLATFORM = params['platform'] || params['system-platform'] || process.env.SYSTEM_PLATFORM || 'Nintendo Switch';
 const ZIP_PASSWORD = params['zip-password'] || process.env.ZIP_PASSWORD || '';
-const PART_SIZE_MB = parseInt(params['part-size-mb'] || '950', 10) || 950; // 950MB parts (AbreHamrahi storage safe limit)
+const PART_SIZE_MB = parseInt(params['part-size-mb'] || '950', 10) || 950; // 950MB upload parts
 const BATCH_LIMIT = parseInt(params['limit'] || '50', 10) || 50;
 const FORCE_REUPLOAD = params['force-reupload'] === true || params['force'] === true || process.env.FORCE_REUPLOAD === 'true';
 const MAX_RUN_MINUTES = parseInt(params['max-time-minutes'] || process.env.MAX_RUN_MINUTES || '180', 10) || 180; // Soft time limit in minutes
@@ -1347,7 +1347,7 @@ async function run() {
                 throw new Error('No downloadable direct ROM links found on the game page. Tip: If this site uses DataNodes or captcha, use --direct-rom-url with the final link after 1 click in browser.');
             }
 
-            console.log(`📦 Selected ${selectedFiles.length} file(s) for download & AbreHamrahi upload.`);
+            console.log(`📦 Selected ${selectedFiles.length} file(s) for download & host upload.`);
             for (const sf of selectedFiles) {
                 console.log(`    - ${sf.name} [${sf.type}]: ${sf.mirrors.length} mirror(s) available`);
             }
@@ -1373,7 +1373,7 @@ async function run() {
                 const baseRarName = generateRomFilename(gameData.title, fileItem, '.rar');
                 const cleanBaseName = baseRarName.replace(/\.(rar|zip|7z)$/i, '');
                 const subFolder = fileItem.type === 'Base Game' ? 'Base_Game' : (fileItem.type === 'Update' ? 'Updates' : 'DLC');
-                const targetHamrahiFolder = `${gameFolderName}/${subFolder}`;
+                const targetUploadFolder = `${gameFolderName}/${subFolder}`;
 
                 let fileSuccess = false;
                 let lastFileError = null;
@@ -1385,7 +1385,7 @@ async function run() {
                             await new Promise(r => setTimeout(r, 4000));
                         }
 
-                        console.log(`    ☁️ Upload folder: "${targetHamrahiFolder}" (FTP/host)`);
+                        console.log(`    ☁️ Upload folder: "${targetUploadFolder}" (FTP/host)`);
 
                         // The host upload API reuses an existing file when name + size match
                         const existingCloudFile = null;
@@ -1426,8 +1426,7 @@ async function run() {
                                 total_parts: 1,
                                 server_name: 'سرور اختصاصی مستقیم (FTP)',
                                 download_url: existingCloudFile.public_url,
-                                folder_path: targetHamrahiFolder,
-                                hamrahi_id: null,
+                                folder_path: targetUploadFolder,
                             });
                             fileSuccess = true;
                             break;
@@ -1644,7 +1643,7 @@ async function run() {
                                 const part = generatedParts[pIdx];
                                 console.log(`    ☁️ Uploading Part ${part.partNumber}/${part.totalParts}: "${part.name}" (${formatBytes(part.size)})...`);
 
-                                const partUploadResult = await uploadFileToHost(part.path, targetHamrahiFolder, {
+                                const partUploadResult = await uploadFileToHost(part.path, targetUploadFolder, {
                                     name: part.name,
                                 });
 
@@ -1672,8 +1671,7 @@ async function run() {
                                     total_parts: part.totalParts,
                                     server_name: 'سرور اختصاصی مستقیم (FTP)',
                                     download_url: partUploadResult.public_url,
-                                    folder_path: targetHamrahiFolder,
-                                    hamrahi_id: null,
+                                    folder_path: targetUploadFolder,
                                 });
 
                                 // Clean up local part file

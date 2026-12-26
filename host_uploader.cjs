@@ -2,7 +2,7 @@
 /**
  * Multi-connection chunked upload client for host-upload-api.php (zero dependencies).
  *
- * CLI (compatible with hamrahi_uploader.cjs output format):
+ * CLI:
  *   node host_uploader.cjs \
  *     --url https://yourdomain.com/api/host-upload.php \
  *     --token YOUR_SECRET \
@@ -28,8 +28,6 @@
  *   uploadFileToHost(filePath, folder, options)
  *   uploadFilesToHost(filePaths, folder, options)
  *   isHostUploadEnabled()
- *   mirrorToHost(filePath, folder, name, concurrency)
- *   mirrorAndPickUrl(hamrahiResult, filePath, folder, name, concurrency)
  */
 
 const fs = require('fs');
@@ -396,26 +394,6 @@ async function uploadFilesToHost(filePaths, folder = 'Videos', options = {}) {
     }));
 }
 
-/**
- * Safe optional mirror for existing sync scripts:
- * - no-op when HOST_UPLOAD_URL / HOST_UPLOAD_TOKEN are absent
- * - never breaks the primary AbreHamrahi upload unless HOST_UPLOAD_REQUIRED=true
- */
-async function mirrorToHost(filePath, folder = 'Videos', name = null, concurrency = DEFAULT_CONCURRENCY) {
-    if (!isHostUploadEnabled()) {
-        return null;
-    }
-    try {
-        return await uploadFileToHost(filePath, folder, { name, connections: clampConcurrency(concurrency) });
-    } catch (err) {
-        console.error(`   ❌ Host upload failed: ${err.message}`);
-        if (String(process.env.HOST_UPLOAD_REQUIRED || '').toLowerCase() === 'true') {
-            throw err;
-        }
-        return null;
-    }
-}
-
 function parseCliArgs(argv) {
     const params = { file: [] };
     for (let i = 0; i < argv.length; i++) {
@@ -469,7 +447,6 @@ async function main() {
         ? [await uploadFileToHost(params.file[0], folder, options)]
         : await uploadFilesToHost(params.file, folder, options);
 
-    // Same output marker used by hamrahi_uploader.cjs so existing parsers work unchanged.
     for (const result of results) {
         console.log(`Public Link: ${result.public_url}`);
         console.log(`Host Path: ${result.path}`);
@@ -491,47 +468,9 @@ if (require.main === module) {
     });
 }
 
-/**
- * Whether the host copy should become the public URL saved in the site database.
- * Set HOST_UPLOAD_PRIMARY=false to keep AbreHamrahi URLs while still mirroring to host.
- */
-function preferHostUrl() {
-    return isHostUploadEnabled()
-        && String(process.env.HOST_UPLOAD_PRIMARY || 'true').toLowerCase() !== 'false';
-}
-
-/**
- * Mirrors a just-uploaded file to the shared host and returns a result object
- * shaped like uploadFileToHamrahi()'s result, with public_url pointing to the
- * host when HOST_UPLOAD_PRIMARY is enabled (default: true).
- */
-async function mirrorAndPickUrl(hamrahiResult, filePath, folder = 'Videos', name = null, concurrency = DEFAULT_CONCURRENCY) {
-    if (!isHostUploadEnabled()) {
-        return hamrahiResult;
-    }
-    const hostResult = await mirrorToHost(filePath, folder, name, concurrency);
-    if (!hostResult) {
-        return hamrahiResult;
-    }
-    if (!preferHostUrl()) {
-        return { ...(hamrahiResult || {}), host_public_url: hostResult.public_url, host_path: hostResult.path };
-    }
-    return {
-        ...(hamrahiResult || {}),
-        public_url: hostResult.public_url,
-        host_public_url: hostResult.public_url,
-        host_path: hostResult.path,
-        size: hostResult.size || (hamrahiResult && hamrahiResult.size),
-        name: hostResult.filename || name || (hamrahiResult && hamrahiResult.name),
-    };
-}
-
 module.exports = {
     uploadFileToHost,
     uploadFilesToHost,
-    mirrorToHost,
-    mirrorAndPickUrl,
-    preferHostUrl,
     isHostUploadEnabled,
     apiCall,
 };

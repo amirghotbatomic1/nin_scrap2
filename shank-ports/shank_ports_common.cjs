@@ -2,7 +2,7 @@
 
 /**
  * Shared helpers for the Shank 1 / Shank 2 Switch port pipeline
- * (NX Porting Kit builds + AbreHamrahi upload + site API).
+ * (NX Porting Kit builds + direct host upload + site API).
  */
 
 const https = require('https');

@@ -566,7 +566,6 @@ async function run() {
             server_name: 'سرور اختصاصی مستقیم (FTP)',
             download_url: uploaded.public_url,
             folder_path: folderPath,
-            hamrahi_id: null,
         });
     }
 

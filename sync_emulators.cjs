@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 /**
- * 🎮 Nintendo Switch Emulators Auto-Sync & AbreHamrahi Cloud Uploader
+ * 🎮 Nintendo Switch Emulators Auto-Sync & Direct Host Uploader
  * 
  * Flow:
  * 1. Fetches current Switch emulators and releases from website API (/api/v1/emulators/sync/list).
@@ -110,7 +110,7 @@ function requestSite(endpoint, method = 'GET', data = null) {
             method: method,
             headers: {
                 'Accept': 'application/json',
-                'User-Agent': 'Emulator-AbreHamrahi-Sync/1.0',
+                'User-Agent': 'Emulator-Host-Sync/1.0',
                 'X-SYNC-TOKEN': SYNC_TOKEN,
                 ...(bodyString ? {
                     'Content-Type': 'application/json',
@@ -216,7 +216,7 @@ async function downloadFileToDisk(url, destPath) {
  */
 async function main() {
     console.log('===========================================================');
-    console.log('🎮 Nintendo Switch Emulators to AbreHamrahi Sync');
+    console.log('🎮 Nintendo Switch Emulators to Host Sync');
     console.log('===========================================================');
 
     if (!isHostUploadEnabled()) {
