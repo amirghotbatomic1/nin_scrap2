@@ -206,13 +206,22 @@ function createProtectedParts(sourceFilePath, destDir, baseName, password = ZIP_
     const cleanBaseName = sanitizeFilename(baseName.replace(/\.(rar|zip|7z|nsp|xci)$/i, ''));
 
     let hasRar = false;
-    let has7z = false;
-    let hasZip = false;
     try { execSync('which rar', { stdio: 'ignore' }); hasRar = true; } catch { }
-    try { execSync('which 7z || which 7za', { stdio: 'ignore' }); has7z = true; } catch { }
-    try { execSync('which zip', { stdio: 'ignore' }); hasZip = true; } catch { }
+    if (!hasRar) {
+        // RAR output is required. Do not silently upload a 7z/zip archive instead.
+        throw new Error('rar tool is not installed on this machine. Install it (e.g. sudo apt-get install -y rar) so the package is compressed as RAR.');
+    }
 
     const parts = [];
+
+    const runRarWithCwd = (rarArgs, label, opts = {}) => {
+        const res = spawnSync('rar', rarArgs, { encoding: 'utf8', ...opts });
+        if (res.error) throw new Error(`rar failed (${label}): ${res.error.message}`);
+        if (res.status !== 0) {
+            const detail = String(res.stderr || res.stdout || '').trim().split('\n').slice(-3).join(' | ');
+            throw new Error(`rar failed (${label}) with code ${res.status}${detail ? `: ${detail}` : ''}`);
+        }
+    };
 
     // Clean up any previous parts with same prefix
     const existingFiles = fs.readdirSync(destDir).filter(f => f.startsWith(`${cleanBaseName}.`));
@@ -220,76 +229,25 @@ function createProtectedParts(sourceFilePath, destDir, baseName, password = ZIP_
         try { fs.unlinkSync(path.join(destDir, ef)); } catch { }
     }
 
+    // -ep1 excludes the base path, so archive root = file/folder contents
+    const sourceArg = sourceFilePath;
+    const rarOptions = {};
+    const passArg = password ? `-p${password}` : '-p-';
+
     // Check if multi-part splitting is needed (> 2000MB)
-    if (totalSize > splitSizeBytes && (hasRar || has7z || hasZip)) {
+    if (totalSize > splitSizeBytes) {
         console.log(`    📦 File size (${formatBytes(totalSize)}) exceeds ${splitSizeMb}MB -> Splitting into ${splitSizeMb}MB RAR parts (.part1.rar, .part2.rar)...`);
 
-        let splitSuccess = false;
+        // Standard RAR multi-volume format (.part1.rar, .part2.rar, etc.)
+        // -m0 (Store mode, zero compression delay) + -p (password) + -ep1 (exclude paths) + -rr3p (3% recovery record) -y (assume yes)
+        const outputBase = path.join(destDir, `${cleanBaseName}.rar`);
+        runRarWithCwd(['a', `-v${splitSizeMb}m`, '-m0', '-rr3p', passArg, '-ep1', '-y', outputBase, sourceArg], 'split rar', rarOptions);
 
-        if (hasRar) {
-            try {
-                // Standard RAR multi-volume format (.part1.rar, .part2.rar, etc.)
-                // -m0 (Store mode, zero compression delay) + -p (password) + -ep1 (exclude paths) + -rr3p (3% recovery record) -y (assume yes)
-                const outputBase = path.join(destDir, `${cleanBaseName}.rar`);
-                const passArg = password ? `-p"${password}"` : '-p-';
-                const cmd = `rar a -v${splitSizeMb}m -m0 -rr3p ${passArg} -ep1 -y "${outputBase}" "${sourceFilePath}"`;
-                execSync(cmd, { stdio: 'inherit' });
+        const createdFiles = fs.readdirSync(destDir)
+            .filter(f => f.startsWith(`${cleanBaseName}.part`) && f.endsWith('.rar'))
+            .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
 
-                const createdFiles = fs.readdirSync(destDir)
-                    .filter(f => f.startsWith(`${cleanBaseName}.part`) && f.endsWith('.rar'))
-                    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
-
-                if (createdFiles.length > 0) {
-                    const totalParts = createdFiles.length;
-                    for (let idx = 0; idx < createdFiles.length; idx++) {
-                        const partFile = createdFiles[idx];
-                        const partPath = path.join(destDir, partFile);
-                        const partStats = fs.statSync(partPath);
-                        parts.push({
-                            path: partPath,
-                            name: partFile,
-                            partNumber: idx + 1,
-                            totalParts: totalParts,
-                            size: partStats.size,
-                            format: 'RAR'
-                        });
-                    }
-                    splitSuccess = true;
-                } else if (fs.existsSync(outputBase)) {
-                    const outStats = fs.statSync(outputBase);
-                    parts.push({
-                        path: outputBase,
-                        name: path.basename(outputBase),
-                        partNumber: 1,
-                        totalParts: 1,
-                        size: outStats.size,
-                        format: 'RAR'
-                    });
-                    splitSuccess = true;
-                }
-            } catch (rarErr) {
-                console.warn(`    ⚠️ RAR command failed (${rarErr.message}). Attempting fallback with 7z...`);
-                // Clean up any failed RAR parts
-                const failedFiles = fs.readdirSync(destDir).filter(f => f.startsWith(`${cleanBaseName}.`) && f.endsWith('.rar'));
-                for (const ff of failedFiles) {
-                    try { fs.unlinkSync(path.join(destDir, ff)); } catch { }
-                }
-            }
-        }
-
-        if (!splitSuccess && has7z) {
-            // Fallback 7z
-            const outputBase = path.join(destDir, `${cleanBaseName}.7z`);
-            const passArg = password ? `-p"${password}"` : '';
-            // For directory sources, run from inside the dir with "." so archive root = package contents
-            const sourceArg = isDirSource ? '.' : `"${sourceFilePath}"`;
-            const cmd = `7z a -v${splitSizeMb}m -mx=0 -mmt=on ${passArg} "${outputBase}" ${sourceArg}`.trim();
-            execSync(cmd, { stdio: 'inherit', cwd: isDirSource ? sourceFilePath : undefined });
-
-            const createdFiles = fs.readdirSync(destDir)
-                .filter(f => f.startsWith(`${cleanBaseName}.7z.`))
-                .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
-
+        if (createdFiles.length > 0) {
             const totalParts = createdFiles.length;
             for (let idx = 0; idx < createdFiles.length; idx++) {
                 const partFile = createdFiles[idx];
@@ -301,59 +259,38 @@ function createProtectedParts(sourceFilePath, destDir, baseName, password = ZIP_
                     partNumber: idx + 1,
                     totalParts: totalParts,
                     size: partStats.size,
-                    format: '7Z'
+                    format: 'RAR'
                 });
             }
-            splitSuccess = true;
-        }
-    } else {
-        // Single part archive (under 2GB) -> use .rar or .zip
-        if (hasRar) {
-            const outputRar = path.join(destDir, `${cleanBaseName}.rar`);
-            const passArg = password ? `-p"${password}"` : '-p-';
-            const cmd = `rar a -m0 -rr3p ${passArg} -ep1 -idq "${outputRar}" "${sourceFilePath}"`;
-            execSync(cmd, { stdio: 'ignore' });
-            const outStats = fs.statSync(outputRar);
+        } else if (fs.existsSync(outputBase)) {
+            const outStats = fs.statSync(outputBase);
             parts.push({
-                path: outputRar,
-                name: path.basename(outputRar),
+                path: outputBase,
+                name: path.basename(outputBase),
                 partNumber: 1,
                 totalParts: 1,
                 size: outStats.size,
                 format: 'RAR'
             });
-        } else if (has7z) {
-            const outputZip = path.join(destDir, `${cleanBaseName}.zip`);
-            const passArg = password ? `-p"${password}"` : '';
-            const sourceArg = isDirSource ? '.' : `"${sourceFilePath}"`;
-            const cmd = `7z a -tzip -mx=0 -mmt=on ${passArg} "${outputZip}" ${sourceArg}`.trim();
-            execSync(cmd, { stdio: 'ignore', cwd: isDirSource ? sourceFilePath : undefined });
-            const outStats = fs.statSync(outputZip);
-            parts.push({
-                path: outputZip,
-                name: path.basename(outputZip),
-                partNumber: 1,
-                totalParts: 1,
-                size: outStats.size,
-                format: 'ZIP'
-            });
-        } else if (hasZip) {
-            const outputZip = path.join(destDir, `${cleanBaseName}.zip`);
-            const sourceDir = isDirSource ? sourceFilePath : path.dirname(sourceFilePath);
-            const sourceBase = isDirSource ? '.' : path.basename(sourceFilePath);
-            const passArg = password ? `-P "${password}"` : '';
-            const cmd = `cd "${sourceDir}" && zip ${isDirSource ? '-r ' : ''}-q -0 ${passArg} "${outputZip}" "${sourceBase}"`.trim();
-            execSync(cmd, { stdio: 'ignore' });
-            const outStats = fs.statSync(outputZip);
-            parts.push({
-                path: outputZip,
-                name: path.basename(outputZip),
-                partNumber: 1,
-                totalParts: 1,
-                size: outStats.size,
-                format: 'ZIP'
-            });
+        } else {
+            throw new Error('rar finished but no RAR part file was created.');
         }
+    } else {
+        // Single part archive (under 2GB) -> RAR
+        const outputRar = path.join(destDir, `${cleanBaseName}.rar`);
+        runRarWithCwd(['a', '-m0', '-rr3p', passArg, '-ep1', '-y', outputRar, sourceArg], 'single rar', rarOptions);
+        if (!fs.existsSync(outputRar)) {
+            throw new Error('rar finished but no RAR file was created.');
+        }
+        const outStats = fs.statSync(outputRar);
+        parts.push({
+            path: outputRar,
+            name: path.basename(outputRar),
+            partNumber: 1,
+            totalParts: 1,
+            size: outStats.size,
+            format: 'RAR'
+        });
     }
 
     // Verify archive integrity before returning parts
@@ -889,25 +826,46 @@ async function downloadRomFile(url, destPath) {
         const destDir = path.dirname(destPath);
         const destFile = path.basename(destPath);
         const userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
-        const ariaArgs = [
-            '-x', '16', '-s', '16', '-j', '1', '-k', '1M',
-            '--min-split-size=1M', '--max-connection-per-server=16',
-            '--connect-timeout=30', '--timeout=60', '--max-tries=3',
-            '--disk-cache=64M', '--check-certificate=false',
-            `--user-agent=${userAgent}`, '--header=Accept: */*',
-            '--retry-wait=3', '--file-allocation=none',
-            '--auto-file-renaming=false', '--allow-overwrite=true',
-            `--dir=${destDir}`, `--out=${destFile}`, url,
-        ];
         // Drop proxy env vars: aria2 rejects common proxy formats (e.g. all_proxy=socks5h://...)
         // and the server downloads directly without a proxy.
         const ariaEnv = { ...process.env };
         for (const key of ['all_proxy', 'ALL_PROXY', 'http_proxy', 'HTTP_PROXY', 'https_proxy', 'HTTPS_PROXY', 'ftp_proxy', 'FTP_PROXY']) {
             delete ariaEnv[key];
         }
-        // Capture aria2's stderr so the real reason shows up in the log.
-        const ariaRes = spawnSync('aria2c', ariaArgs, { stdio: ['ignore', 'inherit', 'pipe'], env: ariaEnv, encoding: 'utf8' });
-        if (ariaRes.stderr) process.stderr.write(ariaRes.stderr);
+        // Capture both stdout and stderr: aria2 prints its real error to stdout.
+        const runAria = (connections) => spawnSync('aria2c', [
+            '-c', '-x', String(connections), '-s', String(connections), '-j', '1', '-k', '1M',
+            '--min-split-size=1M', `--max-connection-per-server=${connections}`,
+            '--connect-timeout=30', '--timeout=60', '--max-tries=3',
+            '--disk-cache=64M', '--check-certificate=false',
+            `--user-agent=${userAgent}`, '--header=Accept: */*',
+            '--retry-wait=3', '--file-allocation=none',
+            '--auto-file-renaming=false', '--allow-overwrite=true',
+            `--dir=${destDir}`, `--out=${destFile}`, url,
+        ], { stdio: ['ignore', 'pipe', 'pipe'], env: ariaEnv, encoding: 'utf8' });
+
+        const describeAriaFailure = (res) => {
+            const lines = `${res.stdout || ''}\n${res.stderr || ''}`
+                .split('\n').map(l => l.trim())
+                .filter(l => l && !/^(Status Legend|\*+$|\(ERR\)|aria2 will resume|If there are any errors)/i.test(l));
+            const tail = lines.slice(-3).join(' | ');
+            return res.error
+                ? `aria2c could not start: ${res.error.message}`
+                : `aria2c exited with code ${res.status}${tail ? `: ${tail}` : ''}`;
+        };
+
+        let ariaRes = runAria(16);
+        if (ariaRes.error || ariaRes.status !== 0) {
+            const firstErr = describeAriaFailure(ariaRes);
+            console.warn(`    ⚠️ Aria2 with 16 connections failed (${firstErr}). Retrying with 4 connections...`);
+            ariaRes = runAria(4);
+            if (ariaRes.error || ariaRes.status !== 0) {
+                const secondErr = describeAriaFailure(ariaRes);
+                console.warn(`    ⚠️ Aria2 failed (${secondErr}). Falling back to Node.js stream download (resumes partial file)...`);
+                // Remove aria2 control file; keep partial data so Node stream can resume it.
+                try { if (fs.existsSync(`${destPath}.aria2`)) fs.unlinkSync(`${destPath}.aria2`); } catch { }
+            }
+        }
         if (!ariaRes.error && ariaRes.status === 0) {
             validateDownloadedRom(destPath);
             const stats = fs.statSync(destPath);
@@ -915,15 +873,6 @@ async function downloadRomFile(url, destPath) {
                 destPath,
                 totalBytes: stats.size
             };
-        }
-        const stderrTail = String(ariaRes.stderr || '').trim().split('\n').slice(-3).join(' | ');
-        const ariaErr = ariaRes.error
-            ? `aria2c could not start: ${ariaRes.error.message}`
-            : `aria2c exited with code ${ariaRes.status}${stderrTail ? `: ${stderrTail}` : ''}`;
-        console.warn(`    ⚠️ Aria2 failed (${ariaErr}). Falling back to Node.js stream download...`);
-        // Remove any partial file from aria2 before the fallback download.
-        for (const leftover of [destPath, `${destPath}.aria2`]) {
-            if (fs.existsSync(leftover)) { try { fs.unlinkSync(leftover); } catch { } }
         }
     } else {
         console.log(`    📥 Downloading via Node.js Stream Pipeline: ${url}`);
