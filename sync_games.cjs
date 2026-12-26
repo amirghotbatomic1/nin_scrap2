@@ -70,6 +70,57 @@ const MAX_RUN_MINUTES = parseInt(params['max-time-minutes'] || process.env.MAX_R
 const RUN_START_TIME = Date.now();
 
 /**
+ * Free bytes available on the filesystem that holds `dir` (null if unknown).
+ */
+function getFreeBytes(dir) {
+    try {
+        const st = fs.statfsSync(dir);
+        return Number(st.bavail) * Number(st.bsize);
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Parse labels like "1.2 GB" or "950 MB" to bytes (null if unreadable).
+ */
+function parseSizeLabel(label) {
+    if (!label) return null;
+    const m = String(label).match(/([\d.]+)\s*(TB|GB|MB|KB|B)/i);
+    if (!m) return null;
+    const mult = { B: 1, KB: 1024, MB: 1024 ** 2, GB: 1024 ** 3, TB: 1024 ** 4 }[m[2].toUpperCase()];
+    const val = parseFloat(m[1]);
+    return Number.isFinite(val) && mult ? Math.ceil(val * mult) : null;
+}
+
+/**
+ * Remove old leftover temp downloads/archives from previous crashed runs.
+ * Only removes files older than `minAgeMs` so active downloads are never touched.
+ */
+function cleanupLeftoverTempFiles(destDir, minAgeMs = 60 * 60 * 1000) {
+    let removed = 0;
+    try {
+        for (const f of fs.readdirSync(destDir)) {
+            const fp = path.join(destDir, f);
+            try {
+                const st = fs.statSync(fp);
+                if (Date.now() - st.mtimeMs < minAgeMs) continue;
+                if (st.isDirectory() && /^multipart_/.test(f)) {
+                    fs.rmSync(fp, { recursive: true, force: true });
+                    removed++;
+                } else if (st.isFile() && (/^download_/.test(f) || /\.(rar|7z|zip)(\.\d+)?$/i.test(f) || /\.part\d+\.rar$/i.test(f) || /\.aria2$/.test(f))) {
+                    fs.unlinkSync(fp);
+                    removed++;
+                }
+            } catch { }
+        }
+    } catch { }
+    if (removed > 0) {
+        console.log(`🧹 Removed ${removed} leftover temp file(s) from previous runs in ${destDir}.`);
+    }
+}
+
+/**
  * Parse multi-game batch text format into an array of game targets.
  * Supported format per block (separated by --- or ===):
  * PAGE: https://switch-romz.com/rom/...
@@ -214,11 +265,23 @@ function createProtectedParts(sourceFilePath, destDir, baseName, password = ZIP_
 
     const parts = [];
 
+    const cleanupBaseParts = () => {
+        try {
+            for (const f of fs.readdirSync(destDir)) {
+                if (f.startsWith(`${cleanBaseName}.`) && /\.(rar|7z|zip|\d+)$/i.test(f)) {
+                    try { fs.unlinkSync(path.join(destDir, f)); } catch { }
+                }
+            }
+        } catch { }
+    };
+
     const runRarWithCwd = (rarArgs, label, opts = {}) => {
         const res = spawnSync('rar', rarArgs, { encoding: 'utf8', ...opts });
-        if (res.error) throw new Error(`rar failed (${label}): ${res.error.message}`);
+        if (res.error) { cleanupBaseParts(); throw new Error(`rar failed (${label}): ${res.error.message}`); }
         if (res.status !== 0) {
-            const detail = String(res.stderr || res.stdout || '').trim().split('\n').slice(-3).join(' | ');
+            const detail = [String(res.stderr || ''), String(res.stdout || '')]
+                .join('\n').split('\n').map(l => l.trim()).filter(Boolean).slice(-4).join(' | ');
+            cleanupBaseParts();
             throw new Error(`rar failed (${label}) with code ${res.status}${detail ? `: ${detail}` : ''}`);
         }
     };
@@ -914,6 +977,12 @@ async function run() {
         fs.mkdirSync(DEST_DIR, { recursive: true });
     }
 
+    cleanupLeftoverTempFiles(DEST_DIR);
+    const initialFree = getFreeBytes(DEST_DIR);
+    if (initialFree != null) {
+        console.log(`💾 Free disk space in ${DEST_DIR}: ${formatBytes(initialFree)}`);
+    }
+
     // 1. Get Pending Items from API (or use batch or single URL)
     let queueItems = [];
     if (BATCH_FILE && fs.existsSync(BATCH_FILE)) {
@@ -1373,6 +1442,18 @@ async function run() {
                             const tempDownloadName = `download_${Date.now()}_${cleanFolderName(gameData.title)}${tempExt}`;
                             const tempLocalFilePath = path.join(DEST_DIR, tempDownloadName);
 
+                            // Disk preflight: the download plus the RAR parts must fit at the same time.
+                            {
+                                const expectedBytes = parseSizeLabel(fileItem.size);
+                                const free = getFreeBytes(DEST_DIR);
+                                if (expectedBytes && free != null) {
+                                    const needed = Math.ceil(expectedBytes * 2.15);
+                                    if (free < needed) {
+                                        throw new Error(`Not enough free disk space in ${DEST_DIR}: need about ${formatBytes(needed)} (download + RAR parts), only ${formatBytes(free)} free. Free space in ${DEST_DIR} and run again.`);
+                                    }
+                                }
+                            }
+
                             for (let mIdx = 0; mIdx < fileItem.mirrors.length; mIdx++) {
                                 const currentMirror = fileItem.mirrors[mIdx];
 
@@ -1545,15 +1626,18 @@ async function run() {
                                 try { fs.rmSync(multiPartTempDir, { recursive: true, force: true }); } catch { }
                             }
 
-                            // Step C: Package & split into 2GB password-protected parts (.part1.rar, .part2.rar)
+                            // Step C: Package & split into RAR parts (.part1.rar, .part2.rar)
                             console.log(`    🔒 Packaging clean ROM into RAR format with password '${ZIP_PASSWORD}'...`);
-                            const generatedParts = createProtectedParts(validRomPath, DEST_DIR, baseRarName, ZIP_PASSWORD, PART_SIZE_MB);
-                            console.log(`    📦 Generated ${generatedParts.length} part(s).`);
-
-                            // Clean up temporary downloaded/extracted source file (or extracted package dir)
-                            if (fs.existsSync(validRomPath)) {
-                                try { fs.rmSync(validRomPath, { recursive: true, force: true }); } catch { }
+                            let generatedParts;
+                            try {
+                                generatedParts = createProtectedParts(validRomPath, DEST_DIR, baseRarName, ZIP_PASSWORD, PART_SIZE_MB);
+                            } finally {
+                                // Always remove the downloaded/extracted source, also when RAR fails, to keep disk space free.
+                                if (fs.existsSync(validRomPath)) {
+                                    try { fs.rmSync(validRomPath, { recursive: true, force: true }); } catch { }
+                                }
                             }
+                            console.log(`    📦 Generated ${generatedParts.length} part(s).`);
 
                             // Step C: Upload all parts to the FTP/host upload API
                             for (let pIdx = 0; pIdx < generatedParts.length; pIdx++) {
@@ -1605,6 +1689,21 @@ async function run() {
                     } catch (fileErr) {
                         lastFileError = fileErr;
                         console.error(`\n    ⚠️ Attempt ${fileAttempt} failed for file ${fileItem.name}: ${fileErr.message}`);
+                        // Clean this attempt's temp download, archive parts and extraction dirs so disk space is freed.
+                        try {
+                            for (const f of fs.readdirSync(DEST_DIR)) {
+                                const fp = path.join(DEST_DIR, f);
+                                try {
+                                    if (f.startsWith(cleanBaseName + '.')) {
+                                        fs.rmSync(fp, { recursive: true, force: true });
+                                    } else if (fs.statSync(fp).isDirectory() && f.startsWith('multipart_')) {
+                                        fs.rmSync(fp, { recursive: true, force: true });
+                                    } else if (f.startsWith('download_')) {
+                                        fs.unlinkSync(fp);
+                                    }
+                                } catch { }
+                            }
+                        } catch { }
                     }
                 }
 
@@ -1667,14 +1766,17 @@ async function run() {
                 }
             }
         } finally {
-            // Clean up any remaining temp files in DEST_DIR after game completes or fails
+            // Clean up any remaining temp files/dirs in DEST_DIR after game completes or fails
             try {
                 const lingering = fs.readdirSync(DEST_DIR);
                 for (const lf of lingering) {
                     try {
                         const fullPath = path.join(DEST_DIR, lf);
-                        if (fs.statSync(fullPath).isFile()) {
+                        const st = fs.statSync(fullPath);
+                        if (st.isFile()) {
                             fs.unlinkSync(fullPath);
+                        } else if (st.isDirectory() && lf.startsWith('multipart_')) {
+                            fs.rmSync(fullPath, { recursive: true, force: true });
                         }
                     } catch { }
                 }
