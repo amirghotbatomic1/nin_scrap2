@@ -902,6 +902,7 @@ async function downloadRomFile(url, destPath) {
             '--connect-timeout=30', '--timeout=60', '--max-tries=3',
             '--disk-cache=64M', '--check-certificate=false',
             `--user-agent=${userAgent}`, '--header=Accept: */*',
+            '--header=Referer: https://nswpedia.com/',
             '--retry-wait=3', '--file-allocation=none',
             '--auto-file-renaming=false', '--allow-overwrite=true',
             `--dir=${destDir}`, `--out=${destFile}`, url,
@@ -910,8 +911,9 @@ async function downloadRomFile(url, destPath) {
         const describeAriaFailure = (res) => {
             const lines = `${res.stdout || ''}\n${res.stderr || ''}`
                 .split('\n').map(l => l.trim())
-                .filter(l => l && !/^(Status Legend|\*+$|\(ERR\)|aria2 will resume|If there are any errors)/i.test(l));
-            const tail = lines.slice(-3).join(' | ');
+                .filter(l => l && !/^(Status Legend|\*+$|\(ERR\)|aria2 will resume|If there are any errors|[|+=-]+|gid\s*[|]|\|.*\|.*\|)/i.test(l));
+            const errors = lines.filter(l => /error|exception|refused|resolve|timeout|failed|forbidden|not found|status/i.test(l));
+            const tail = (errors.length ? errors : lines).slice(-3).join(' | ');
             return res.error
                 ? `aria2c could not start: ${res.error.message}`
                 : `aria2c exited with code ${res.status}${tail ? `: ${tail}` : ''}`;
@@ -942,6 +944,7 @@ async function downloadRomFile(url, destPath) {
     }
 
     const dlRes = await downloadFile(url, destPath, {
+        maxAttempts: 8,
         onProgress: (p) => {
             process.stdout.write(`\r⏳ Downloading: ${p.percentage.toFixed(1)}% [${formatBytes(p.downloadedBytes)} / ${formatBytes(p.totalBytes)}] @ ${formatBytes(p.speedBytesPerSec)}/s`);
         }

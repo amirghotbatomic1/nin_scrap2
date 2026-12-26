@@ -1985,9 +1985,9 @@ async function scrapeGame(gameUrl, options = { resolveMirrors: true, concurrency
 }
 
 /**
- * Download a file from URL with resume support, auto redirects, and progress callback
+ * Single download attempt with resume support, auto redirects, and progress callback.
  */
-function downloadFile(urlStr, destPath, options = {}) {
+function downloadFileOnce(urlStr, destPath, options = {}, redirectDepth = 0) {
     return new Promise((resolve, reject) => {
         const parsedUrl = new URL(urlStr);
         const protocol = parsedUrl.protocol === 'https:' ? https : http;
@@ -2020,14 +2020,20 @@ function downloadFile(urlStr, destPath, options = {}) {
         let lastSpeedCheck = startTime;
         let bytesSinceLastCheck = 0;
         let currentSpeed = 0;
+        let settled = false;
 
         const req = protocol.request(reqOptions, (res) => {
             if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+                if (redirectDepth >= 8) {
+                    return reject(new Error('Too many redirects while downloading'));
+                }
                 const nextUrl = new URL(res.headers.location, urlStr).href;
-                return resolve(downloadFile(nextUrl, destPath, { ...options, referer: urlStr }));
+                res.resume();
+                return resolve(downloadFileOnce(nextUrl, destPath, { ...options, referer: urlStr }, redirectDepth + 1));
             }
 
             if (res.statusCode === 416) {
+                res.resume();
                 return resolve({
                     destPath,
                     totalBytes: existingBytes,
@@ -2036,7 +2042,10 @@ function downloadFile(urlStr, destPath, options = {}) {
             }
 
             if (res.statusCode !== 200 && res.statusCode !== 206) {
-                return reject(new Error(`Download failed with HTTP ${res.statusCode}: ${res.statusMessage}`));
+                res.resume();
+                const httpErr = new Error(`Download failed with HTTP ${res.statusCode}: ${res.statusMessage}`);
+                httpErr.statusCode = res.statusCode;
+                return reject(httpErr);
             }
 
             let finalFilename = null;
@@ -2057,10 +2066,21 @@ function downloadFile(urlStr, destPath, options = {}) {
 
             let downloadedBytes = res.statusCode === 206 ? existingBytes : 0;
 
+            const fail = (err) => {
+                if (settled) return;
+                settled = true;
+                try { fileStream.destroy(); } catch { }
+                reject(err);
+            };
+
             res.on('data', chunk => {
+                if (settled) return;
                 downloadedBytes += chunk.length;
                 bytesSinceLastCheck += chunk.length;
-                fileStream.write(chunk);
+                if (!fileStream.write(chunk)) {
+                    res.pause();
+                    fileStream.once('drain', () => res.resume());
+                }
 
                 const now = Date.now();
                 if (now - lastSpeedCheck >= 500) {
@@ -2080,10 +2100,26 @@ function downloadFile(urlStr, destPath, options = {}) {
             });
 
             res.on('end', () => {
+                if (settled) return;
+                if (!res.complete) {
+                    return fail(new Error('Download connection closed before completion'));
+                }
                 fileStream.end();
             });
 
+            res.on('aborted', () => {
+                fail(new Error('Download connection aborted before completion'));
+            });
+
+            res.on('close', () => {
+                if (!res.complete) {
+                    fail(new Error('Download stream closed before completion'));
+                }
+            });
+
             fileStream.on('finish', () => {
+                if (settled) return;
+                settled = true;
                 resolve({
                     destPath,
                     finalFilename,
@@ -2091,19 +2127,48 @@ function downloadFile(urlStr, destPath, options = {}) {
                 });
             });
 
-            fileStream.on('error', err => {
-                reject(err);
-            });
-
-            res.on('error', err => {
-                fileStream.destroy();
-                reject(err);
-            });
+            fileStream.on('error', err => fail(err));
+            res.on('error', err => fail(err));
         });
 
-        req.on('error', reject);
+        req.setTimeout(Number(options.socketTimeoutMs || 60000), () => {
+            req.destroy(new Error('Download stalled (no data received for 60s)'));
+        });
+
+        req.on('error', err => {
+            if (settled) return;
+            settled = true;
+            reject(err);
+        });
         req.end();
     });
+}
+
+/**
+ * Download a file from URL with resume support, auto redirects, and progress callback.
+ * Retries interrupted streams and resumes from the partial file (HTTP Range).
+ */
+async function downloadFile(urlStr, destPath, options = {}) {
+    const maxAttempts = Math.max(1, Number(options.maxAttempts || 5));
+    let lastErr;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+            return await downloadFileOnce(urlStr, destPath, options);
+        } catch (err) {
+            lastErr = err;
+            // Do not retry permanent HTTP errors (403/404 etc.); retry timeouts/429/5xx and network errors.
+            const code = Number(err && err.statusCode);
+            if (code && ![408, 429].includes(code) && code < 500) {
+                throw err;
+            }
+            if (attempt < maxAttempts) {
+                const waitMs = Math.min(20000, 2000 * attempt);
+                console.warn(`\n    ⚠️ Stream download interrupted (attempt ${attempt}/${maxAttempts}): ${err.message}. Resuming from partial file in ${waitMs / 1000}s...`);
+                await new Promise(r => setTimeout(r, waitMs));
+            }
+        }
+    }
+    throw lastErr;
 }
 
 // Module Exports
