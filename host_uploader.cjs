@@ -18,7 +18,7 @@
  *   HOST_UPLOAD_URL         Full URL of host-upload-api.php
  *   HOST_UPLOAD_TOKEN       Secret token (falls back to SYNC_API_TOKEN)
  *   HOST_UPLOAD_FOLDER      Default folder (default: Videos)
- *   HOST_UPLOAD_CONCURRENCY Parallel connections (default: 8, max: 32)
+ *   HOST_UPLOAD_CONCURRENCY Parallel connections (default: 4, max: 32; 1 = single connection)
  *   HOST_UPLOAD_CHUNK_SIZE  Chunk size, e.g. 4M / 8388608 (auto from server if unset)
  *   HOST_UPLOAD_METHOD      auto | put | post (default: auto; PUT falls back to POST)
  *   HOST_UPLOAD_REQUIRED    'true' -> fail the process on host upload error
@@ -36,7 +36,7 @@ const path = require('path');
 const crypto = require('crypto');
 
 const DEFAULT_TIMEOUT = Number(process.env.HOST_UPLOAD_TIMEOUT || 120000);
-const DEFAULT_CONCURRENCY = Number(process.env.HOST_UPLOAD_CONCURRENCY || 1);
+const DEFAULT_CONCURRENCY = Number(process.env.HOST_UPLOAD_CONCURRENCY || 4);
 const MAX_CONCURRENCY = 32;
 
 function clampConcurrency(value) {
@@ -237,10 +237,15 @@ async function uploadFileToHost(filePath, folder = 'Videos', options = {}) {
         throw new Error(`File is empty: ${filePath}`);
     }
     const name = options.name || path.basename(filePath);
-    // Single connection: chunks are sent one by one. Shared hosts are more stable this way.
-    const connections = 1;
+    // Several connections in parallel (default 4). Set HOST_UPLOAD_CONCURRENCY=1
+    // to force a single sequential connection.
+    const connections = clampConcurrency(
+        options.connections !== undefined ? options.connections :
+        options.concurrency !== undefined ? options.concurrency :
+        process.env.HOST_UPLOAD_CONCURRENCY
+    );
     const timeout = Number(options.timeout || DEFAULT_TIMEOUT);
-    let methodPref = String(options.method || process.env.HOST_UPLOAD_METHOD || 'post').toLowerCase();
+    let methodPref = String(options.method || process.env.HOST_UPLOAD_METHOD || 'auto').toLowerCase();
     const userChunkSize = parseSize(options.chunkSize !== undefined ? options.chunkSize : process.env.HOST_UPLOAD_CHUNK_SIZE);
 
     const ping = await apiCall(apiUrl, token, 'ping', { timeout });
@@ -248,8 +253,16 @@ async function uploadFileToHost(filePath, folder = 'Videos', options = {}) {
         throw new Error(`File size ${size} exceeds host limit ${ping.max_file_size}`);
     }
 
-    // Simple mode: POST only (old shared hosts often block PUT).
-    const modes = methodPref === 'put' ? ['PUT', 'POST'] : ['POST'];
+    // Prefer PUT: the server accepts larger chunks (8 MB) with it, so fewer
+    // requests are needed. Fall back to POST when PUT is blocked.
+    let modes;
+    if (methodPref === 'post') {
+        modes = ['POST'];
+    } else if (methodPref === 'put') {
+        modes = ['PUT', 'POST'];
+    } else {
+        modes = (ping.supports_put === false) ? ['POST'] : ['PUT', 'POST'];
+    }
 
     const digest = await sha256File(filePath);
     let lastError = null;
@@ -259,11 +272,11 @@ async function uploadFileToHost(filePath, folder = 'Videos', options = {}) {
     for (let m = 0; m < modes.length; m++) {
         const method = modes[m];
         const serverChunkMax = Number((method === 'PUT' ? ping.put_max_chunk_size : ping.max_chunk_size) || 2 * 1024 * 1024);
-        const preferred = userChunkSize || 4 * 1024 * 1024;
+        const preferred = userChunkSize || serverChunkMax;
         const chunkSize = Math.max(64 * 1024, Math.min(preferred, serverChunkMax));
 
         if (m === 0) {
-            console.log(`🏠 Host upload: ${name} (${(size / 1048576).toFixed(2)} MB) → ${folder || '/'} [${method}, chunk ${(chunkSize / 1048576).toFixed(2)} MB, single connection]`);
+            console.log(`🏠 Host upload: ${name} (${(size / 1048576).toFixed(2)} MB) → ${folder || '/'} [${method}, chunk ${(chunkSize / 1048576).toFixed(2)} MB, ${connections} connection(s)]`);
         }
 
         let init;
@@ -313,27 +326,38 @@ async function uploadFileToHost(filePath, folder = 'Videos', options = {}) {
 
         let done = 0;
         let blocked = false;
+        let fatalErr = null;
+        const progressEvery = Math.max(1, Math.min(20, Math.floor(pending.length / 10) || 1));
         try {
-            // Sequential upload on one connection.
-            for (const index of pending) {
-                const start = index * effectiveChunk;
-                const length = Math.min(effectiveChunk, size - start);
-                try {
-                    await uploadChunkWithRetries({
-                        apiUrl, token, uploadId, index, filePath, start, length, method, timeout,
-                    });
-                } catch (err) {
-                    if (isMethodBlocked(err)) {
-                        blocked = true;
-                        break;
+            // Parallel upload with a fixed pool of connections.
+            let cursor = 0;
+            const worker = async () => {
+                while (!blocked && !fatalErr) {
+                    const pos = cursor++;
+                    if (pos >= pending.length) return;
+                    const index = pending[pos];
+                    const start = index * effectiveChunk;
+                    const length = Math.min(effectiveChunk, size - start);
+                    try {
+                        await uploadChunkWithRetries({
+                            apiUrl, token, uploadId, index, filePath, start, length, method, timeout,
+                        });
+                    } catch (err) {
+                        if (isMethodBlocked(err)) {
+                            blocked = true;
+                            return;
+                        }
+                        if (!fatalErr) fatalErr = err;
+                        return;
                     }
-                    throw err;
+                    done++;
+                    if (done % progressEvery === 0 || done === pending.length) {
+                        console.log(`   📦 Chunks: ${done}/${pending.length}`);
+                    }
                 }
-                done++;
-                if (done % 20 === 0 || done === pending.length) {
-                    console.log(`   📦 Chunks: ${done}/${pending.length}`);
-                }
-            }
+            };
+            await Promise.all(Array.from({ length: Math.min(connections, pending.length) }, () => worker()));
+            if (fatalErr) throw fatalErr;
             if (blocked) {
                 lastError = new Error(`HTTP method ${method} blocked on chunk upload`);
                 await cancelSession();
