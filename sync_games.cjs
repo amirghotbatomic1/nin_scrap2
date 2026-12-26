@@ -18,7 +18,7 @@ const https = require('https');
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
-const { execSync } = require('child_process');
+const { execSync, spawnSync } = require('child_process');
 
 const {
     scrapeGame,
@@ -889,32 +889,54 @@ async function downloadRomFile(url, destPath) {
         const destDir = path.dirname(destPath);
         const destFile = path.basename(destPath);
         const userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
-        const ariaCmd = `aria2c -x 16 -s 16 -j 1 -k 1M --min-split-size=1M --max-connection-per-server=16 --disk-cache=64M --check-certificate=false --user-agent="${userAgent}" --header="Accept: */*" --retry-wait=3 --file-allocation=none --dir="${destDir}" --out="${destFile}" "${url}"`;
+        const ariaArgs = [
+            '-x', '16', '-s', '16', '-j', '1', '-k', '1M',
+            '--min-split-size=1M', '--max-connection-per-server=16',
+            '--connect-timeout=30', '--timeout=60', '--max-tries=3',
+            '--disk-cache=64M', '--check-certificate=false',
+            `--user-agent=${userAgent}`, '--header=Accept: */*',
+            '--retry-wait=3', '--file-allocation=none',
+            '--auto-file-renaming=false', '--allow-overwrite=true',
+            `--dir=${destDir}`, `--out=${destFile}`, url,
+        ];
         // Drop proxy env vars: aria2 rejects common proxy formats (e.g. all_proxy=socks5h://...)
         // and the server downloads directly without a proxy.
         const ariaEnv = { ...process.env };
         for (const key of ['all_proxy', 'ALL_PROXY', 'http_proxy', 'HTTP_PROXY', 'https_proxy', 'HTTPS_PROXY', 'ftp_proxy', 'FTP_PROXY']) {
             delete ariaEnv[key];
         }
-        execSync(ariaCmd, { stdio: 'inherit', env: ariaEnv });
-
-        validateDownloadedRom(destPath);
-        const stats = fs.statSync(destPath);
-        return {
-            destPath,
-            totalBytes: stats.size
-        };
+        // Capture aria2's stderr so the real reason shows up in the log.
+        const ariaRes = spawnSync('aria2c', ariaArgs, { stdio: ['ignore', 'inherit', 'pipe'], env: ariaEnv, encoding: 'utf8' });
+        if (ariaRes.stderr) process.stderr.write(ariaRes.stderr);
+        if (!ariaRes.error && ariaRes.status === 0) {
+            validateDownloadedRom(destPath);
+            const stats = fs.statSync(destPath);
+            return {
+                destPath,
+                totalBytes: stats.size
+            };
+        }
+        const stderrTail = String(ariaRes.stderr || '').trim().split('\n').slice(-3).join(' | ');
+        const ariaErr = ariaRes.error
+            ? `aria2c could not start: ${ariaRes.error.message}`
+            : `aria2c exited with code ${ariaRes.status}${stderrTail ? `: ${stderrTail}` : ''}`;
+        console.warn(`    ⚠️ Aria2 failed (${ariaErr}). Falling back to Node.js stream download...`);
+        // Remove any partial file from aria2 before the fallback download.
+        for (const leftover of [destPath, `${destPath}.aria2`]) {
+            if (fs.existsSync(leftover)) { try { fs.unlinkSync(leftover); } catch { } }
+        }
     } else {
         console.log(`    📥 Downloading via Node.js Stream Pipeline: ${url}`);
-        const dlRes = await downloadFile(url, destPath, {
-            onProgress: (p) => {
-                process.stdout.write(`\r⏳ Downloading: ${p.percent}% [${formatBytes(p.downloaded)} / ${formatBytes(p.total)}] @ ${formatBytes(p.speed)}/s`);
-            }
-        });
-        console.log('');
-        validateDownloadedRom(destPath);
-        return dlRes;
     }
+
+    const dlRes = await downloadFile(url, destPath, {
+        onProgress: (p) => {
+            process.stdout.write(`\r⏳ Downloading: ${p.percentage.toFixed(1)}% [${formatBytes(p.downloadedBytes)} / ${formatBytes(p.totalBytes)}] @ ${formatBytes(p.speedBytesPerSec)}/s`);
+        }
+    });
+    console.log('');
+    validateDownloadedRom(destPath);
+    return dlRes;
 }
 
 function cleanFolderName(title) {
