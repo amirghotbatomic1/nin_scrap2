@@ -38,7 +38,7 @@ const path = require('path');
 const crypto = require('crypto');
 
 const DEFAULT_TIMEOUT = Number(process.env.HOST_UPLOAD_TIMEOUT || 120000);
-const DEFAULT_CONCURRENCY = Number(process.env.HOST_UPLOAD_CONCURRENCY || 8);
+const DEFAULT_CONCURRENCY = Number(process.env.HOST_UPLOAD_CONCURRENCY || 1);
 const MAX_CONCURRENCY = 32;
 
 function clampConcurrency(value) {
@@ -106,6 +106,9 @@ async function apiCall(apiUrl, token, action, {
     const headers = {
         'X-UPLOAD-TOKEN': token,
         Accept: 'application/json',
+        // Fresh connection per request: shared hosts often drop reused sockets
+        // and Node fetch then fails with "fetch failed".
+        Connection: 'close',
     };
     let payload;
     if (json !== null) {
@@ -236,9 +239,10 @@ async function uploadFileToHost(filePath, folder = 'Videos', options = {}) {
         throw new Error(`File is empty: ${filePath}`);
     }
     const name = options.name || path.basename(filePath);
-    const connections = clampConcurrency(options.connections || options.concurrency);
+    // Single connection: chunks are sent one by one. Shared hosts are more stable this way.
+    const connections = 1;
     const timeout = Number(options.timeout || DEFAULT_TIMEOUT);
-    const methodPref = String(options.method || process.env.HOST_UPLOAD_METHOD || 'auto').toLowerCase();
+    let methodPref = String(options.method || process.env.HOST_UPLOAD_METHOD || 'post').toLowerCase();
     const userChunkSize = parseSize(options.chunkSize !== undefined ? options.chunkSize : process.env.HOST_UPLOAD_CHUNK_SIZE);
 
     const ping = await apiCall(apiUrl, token, 'ping', { timeout });
@@ -246,17 +250,8 @@ async function uploadFileToHost(filePath, folder = 'Videos', options = {}) {
         throw new Error(`File size ${size} exceeds host limit ${ping.max_file_size}`);
     }
 
-    // PUT bypasses post_max_size on mod_php -> larger chunks, fewer requests.
-    // If the host (or mod_security) blocks PUT, transparently fall back to POST.
-    const modes = [];
-    if (methodPref === 'put') {
-        modes.push('PUT');
-    } else if (methodPref === 'post') {
-        modes.push('POST');
-    } else {
-        if (ping.supports_put && Number(ping.put_max_chunk_size) > 0) modes.push('PUT');
-        modes.push('POST');
-    }
+    // Simple mode: POST only (old shared hosts often block PUT).
+    const modes = methodPref === 'put' ? ['PUT', 'POST'] : ['POST'];
 
     const digest = await sha256File(filePath);
     let lastError = null;
@@ -270,7 +265,7 @@ async function uploadFileToHost(filePath, folder = 'Videos', options = {}) {
         const chunkSize = Math.max(64 * 1024, Math.min(preferred, serverChunkMax));
 
         if (m === 0) {
-            console.log(`🏠 Host upload: ${name} (${(size / 1048576).toFixed(2)} MB) → ${folder || '/'} [${method}, chunk ${(chunkSize / 1048576).toFixed(2)} MB, ${connections} connections]`);
+            console.log(`🏠 Host upload: ${name} (${(size / 1048576).toFixed(2)} MB) → ${folder || '/'} [${method}, chunk ${(chunkSize / 1048576).toFixed(2)} MB, single connection]`);
         }
 
         let init;
@@ -318,12 +313,11 @@ async function uploadFileToHost(filePath, folder = 'Videos', options = {}) {
             console.log(`   🔄 Resuming: ${totalChunks - pending.length}/${totalChunks} chunks already uploaded.`);
         }
 
-        let cursor = 0;
         let done = 0;
         let blocked = false;
-        const worker = async () => {
-            while (cursor < pending.length && !blocked) {
-                const index = pending[cursor++];
+        try {
+            // Sequential upload on one connection.
+            for (const index of pending) {
                 const start = index * effectiveChunk;
                 const length = Math.min(effectiveChunk, size - start);
                 try {
@@ -333,7 +327,7 @@ async function uploadFileToHost(filePath, folder = 'Videos', options = {}) {
                 } catch (err) {
                     if (isMethodBlocked(err)) {
                         blocked = true;
-                        return;
+                        break;
                     }
                     throw err;
                 }
@@ -342,9 +336,6 @@ async function uploadFileToHost(filePath, folder = 'Videos', options = {}) {
                     console.log(`   📦 Chunks: ${done}/${pending.length}`);
                 }
             }
-        };
-        try {
-            await Promise.all(Array.from({ length: Math.min(connections, Math.max(1, pending.length)) }, worker));
             if (blocked) {
                 lastError = new Error(`HTTP method ${method} blocked on chunk upload`);
                 await cancelSession();

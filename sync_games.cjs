@@ -1591,7 +1591,6 @@ async function run() {
 
                                 const partUploadResult = await uploadFileToHost(part.path, targetHamrahiFolder, {
                                     name: part.name,
-                                    concurrency: 4,
                                 });
 
                                 if (!partUploadResult || !partUploadResult.public_url || !partUploadResult.public_url.startsWith('http')) {
