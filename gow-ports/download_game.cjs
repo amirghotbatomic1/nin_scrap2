@@ -135,14 +135,26 @@ async function resolveDownload(url, dir, nameHintFallback) {
     ).path;
 }
 
+// Read only the first bytes of a file: fs.readFileSync on the whole file fails for files over 2 GiB.
+function readHeadBytes(filePath, length) {
+    const fd = fs.openSync(filePath, 'r');
+    try {
+        const buf = Buffer.alloc(length);
+        const read = fs.readSync(fd, buf, 0, length, 0);
+        return buf.subarray(0, read);
+    } finally {
+        fs.closeSync(fd);
+    }
+}
+
 function validateDownload(filePath, label) {
     const stat = fs.statSync(filePath);
     console.log(`    📦 Got ${path.basename(filePath)} (${formatBytes(stat.size)})`);
     if (stat.size < 4096) {
-        const head = fs.readFileSync(filePath).toString('utf-8', 0, 300);
+        const head = readHeadBytes(filePath, 300).toString('utf-8');
         throw new Error(`${label} file is too small (${stat.size} bytes). It starts with: ${head.slice(0, 160)}`);
     }
-    const head = fs.readFileSync(filePath).toString('utf-8', 0, 64).trimStart().toLowerCase();
+    const head = readHeadBytes(filePath, 64).toString('utf-8').trimStart().toLowerCase();
     if (head.startsWith('<!doctype html') || head.startsWith('<html')) {
         throw new Error(
             `${label} link returned an HTML page instead of the file (a login/quota page, or the link is not a direct download).`
