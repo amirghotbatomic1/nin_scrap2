@@ -66,6 +66,7 @@ const ZIP_PASSWORD = params['zip-password'] || process.env.ZIP_PASSWORD || '';
 const PART_SIZE_MB = parseInt(params['part-size-mb'] || '950', 10) || 950; // 950MB upload parts
 const BATCH_LIMIT = parseInt(params['limit'] || '50', 10) || 50;
 const FORCE_REUPLOAD = params['force-reupload'] === true || params['force'] === true || process.env.FORCE_REUPLOAD === 'true';
+const APPEND_FILES = params['append'] === true || params['append-files'] === true || params['append-files'] === 'true' || process.env.APPEND_FILES === 'true';
 const MAX_RUN_MINUTES = parseInt(params['max-time-minutes'] || process.env.MAX_RUN_MINUTES || '180', 10) || 180; // Soft time limit in minutes
 const RUN_START_TIME = Date.now();
 
@@ -970,6 +971,9 @@ async function run() {
     console.log(`📦 Multi-Part Splitting (RAR): ${PART_SIZE_MB} MB (2 GB) parts`);
     console.log('===============================================================');
     console.log(`🌐 Target Website API: ${API_BASE_URL}`);
+    if (APPEND_FILES) {
+        console.log('➕ Append mode: new file(s) will be added to the game, existing files are kept.');
+    }
 
     if (!isHostUploadEnabled()) {
         console.error('❌ Error: Missing HOST_UPLOAD_URL or HOST_UPLOAD_TOKEN environment variable.');
@@ -1744,6 +1748,7 @@ async function run() {
                     genres: gameData.genres || ['Arcade', 'Action'],
                 },
                 uploaded_files: uploadedFiles,
+                append_files: APPEND_FILES,
                 nswpedia_url: item.nswpedia_url,
             };
 

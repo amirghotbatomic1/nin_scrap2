@@ -29,6 +29,11 @@ on:
         description: 'DLC Direct Download Link (For single game)'
         required: false
         type: string
+      append_files:
+        description: '➕ افزودن فایل جدید (آپدیت/DLC/بازی اصلی) به لینک‌های موجود بازی بدون پاک کردن بقیه فایل‌ها'
+        required: false
+        default: false
+        type: boolean
       platform:
         description: '🎮 پلتفرم عنوان (پیش‌فرض: Nintendo Switch)'
         required: false
@@ -117,6 +122,10 @@ jobs:
 
           if [ -n "${{ github.event.inputs.platform }}" ]; then
             CMD="$CMD --platform \"${{ github.event.inputs.platform }}\""
+          fi
+
+          if [ "${{ github.event.inputs.append_files }}" == "true" ]; then
+            CMD="$CMD --append"
           fi
 
           echo "🚀 Executing pipeline..."
