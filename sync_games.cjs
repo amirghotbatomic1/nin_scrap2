@@ -63,7 +63,7 @@ const DIRECT_UPDATE_URL = params['direct-update-url'] || null;
 const DIRECT_DLC_URL = params['direct-dlc-url'] || null;
 const SYSTEM_PLATFORM = params['platform'] || params['system-platform'] || process.env.SYSTEM_PLATFORM || 'Nintendo Switch';
 const ZIP_PASSWORD = params['zip-password'] || process.env.ZIP_PASSWORD || '';
-const PART_SIZE_MB = parseInt(params['part-size-mb'] || '950', 10) || 950; // 950MB upload parts
+const PART_SIZE_MB = parseInt(params['part-size-mb'] || '2048', 10) || 2048; // 2048MB (2 GB) upload parts
 const BATCH_LIMIT = parseInt(params['limit'] || '50', 10) || 50;
 const FORCE_REUPLOAD = params['force-reupload'] === true || params['force'] === true || process.env.FORCE_REUPLOAD === 'true';
 const APPEND_FILES = params['append'] === true || params['append-files'] === true || params['append-files'] === 'true' || process.env.APPEND_FILES === 'true';
