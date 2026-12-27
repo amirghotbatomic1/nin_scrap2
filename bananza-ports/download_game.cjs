@@ -215,8 +215,50 @@ function isArchive(filePath) {
     return isArchiveName(filePath) || Boolean(archiveKindByContent(filePath));
 }
 
+/** A NUP container, by its extension or its "NUP" magic (a download link may end in .bin). */
 function isNup(filePath) {
-    return /\.nup$/i.test(path.basename(filePath));
+    if (/\.nup$/i.test(path.basename(filePath))) return true;
+    try {
+        if (!fs.statSync(filePath).isFile()) return false;
+        const fd = fs.openSync(filePath, 'r');
+        try {
+            const head = Buffer.alloc(4);
+            const n = fs.readSync(fd, head, 0, 4, 0);
+            return n >= 3 && head.subarray(0, 3).toString('latin1') === 'NUP';
+        } finally {
+            fs.closeSync(fd);
+        }
+    } catch {
+        return false;
+    }
+}
+
+/** The largest NUP file in a folder tree (a .rar/.zip dump may hold one .nup inside). */
+function findNupFile(searchRoot) {
+    if (!searchRoot || !fs.existsSync(searchRoot)) return null;
+    if (fs.statSync(searchRoot).isFile()) return isNup(searchRoot) ? searchRoot : null;
+    const hits = walkFiles(searchRoot)
+        .filter((f) => isNup(f))
+        .map((f) => ({ file: f, size: fs.statSync(f).size }))
+        .sort((a, b) => b.size - a.size);
+    return hits.length ? hits[0].file : null;
+}
+
+/** Keep a NUP for the build job and return its path for input.json. */
+function placeNup(filePath, outDir, local) {
+    if (local) {
+        const abs = path.resolve(filePath);
+        console.log(`    ✅ NUP ready: ${abs} (extracted in the build job)`);
+        return abs;
+    }
+    const nupDir = ensureDir(path.join(outDir, 'nup'));
+    let name = sanitizeFilename(path.basename(filePath));
+    if (!/\.nup$/i.test(name)) name += '.nup';
+    const target = path.join(nupDir, name);
+    if (path.resolve(target) !== path.resolve(filePath)) fs.renameSync(filePath, target);
+    const rel = path.relative(outDir, target).split(path.sep).join('/');
+    console.log(`    ✅ NUP ready: ${rel} (extracted in the build job)`);
+    return rel;
 }
 
 function copyDir(src, dest) {
@@ -444,12 +486,8 @@ async function run() {
         } else {
             throw new Error(`A local dump folder must be laid out as <dump>/updates/${updateVersion}/exefs and romfs (got ${exefs}).`);
         }
-    } else if (isNup(gamePrepared.downloaded) && !params.file) {
-        const nupDir = ensureDir(path.join(outDir, 'nup'));
-        const target = path.join(nupDir, sanitizeFilename(path.basename(gamePrepared.downloaded)));
-        if (path.resolve(target) !== path.resolve(gamePrepared.downloaded)) fs.renameSync(gamePrepared.downloaded, target);
-        nupRel = path.relative(outDir, target).split(path.sep).join('/');
-        console.log(`    ✅ NUP ready: ${nupRel} (extracted in the build job)`);
+    } else if (isNup(gamePrepared.downloaded)) {
+        nupRel = placeNup(gamePrepared.downloaded, outDir, gamePrepared.local);
     } else {
         // Extract to game/ (kept as is if it already holds updates/<version>/exefs)
         let searchRoot = gamePrepared.downloaded;
@@ -470,9 +508,6 @@ async function run() {
                 }
             }
         }
-        if (isNup(searchRoot)) {
-            throw new Error('A local .nup must have the .nup extension and be passed with --file (or downloaded by --url).');
-        }
         let exefs = findExefsFolder(searchRoot);
         if (!exefs && extracted && fs.existsSync(searchRoot) && fs.statSync(searchRoot).isDirectory()) {
             // the dump archive may hold inner archives (e.g. a .rar with a .zip or a split .rar set)
@@ -480,10 +515,15 @@ async function run() {
             exefs = findExefsFolder(searchRoot);
         }
         if (!exefs) {
-            throw new Error(
-                `No Donkey Kong Bananza dump (exefs with main + main.npdm, romfs beside it) was found in ${path.basename(gamePrepared.downloaded)}.`
-            );
-        }
+            // a Switch 2 dump archive (e.g. a .rar) holds a .nup: keep it for the build job
+            const nupFile = findNupFile(searchRoot);
+            if (!nupFile) {
+                throw new Error(
+                    `No Donkey Kong Bananza dump (exefs with main + main.npdm, romfs beside it, or a .nup) was found in ${path.basename(gamePrepared.downloaded)}.`
+                );
+            }
+            nupRel = placeNup(nupFile, outDir, gamePrepared.local);
+        } else {
         const up = path.dirname(exefs); // .../updates/<n> or .../base
         const updatesDir = path.dirname(up);
         if (path.basename(up) === updateVersion && path.basename(updatesDir) === 'updates') {
@@ -512,6 +552,7 @@ async function run() {
             }
         }
         console.log(`    ✅ Game dump ready: ${path.relative(outDir, finalDump)}`);
+        }
     }
 
     // Clean up leftover download folders so the artifact only has the extracted content.
