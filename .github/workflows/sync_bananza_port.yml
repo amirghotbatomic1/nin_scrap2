@@ -1,0 +1,270 @@
+name: 🎮 Donkey Kong Bananza Switch Port (Ounce2NX, NSP + direct host + site)
+
+# Builds Donkey Kong Bananza (Switch 2) as an installable NSP that runs natively on Switch 1 through
+# Ounce2NX (traumzip/Ounce2NX), like the Shank / God of War Collection pipelines, and publishes it
+# the same way sync_games does:
+#   1. prepare (ubuntu): downloads the Ounce2NX source + Linux toolkit of the tag in ports.json and
+#      the user's own dump of Bananza update 3.2.0 (zip/rar/7z/tar or .nup), extracts everything
+#   2. build (ubuntu-22.04): builds the packed title with Ounce2NX's pack-game.py: shader pack
+#      (o2n_shextract + o2n_shbuild), movie pack, menu pictures, then hacBrewPack with prod.keys
+#      (PROD_KEYS / PROD_KEYS_B64 secret, else the site keys link)
+#   3. publish (ubuntu): IGN metadata + screenshots + trailer, password-protected archive parts on
+#      the direct host (Nintendo_Switch/Donkey_Kong_Bananza/Base_Game/), and the game page
+#
+# Secrets: SITE_URL, SYNC_API_TOKEN, HOST_UPLOAD_URL, HOST_UPLOAD_TOKEN, ZIP_PASSWORD
+#          (+ optional PROD_KEYS / PROD_KEYS_B64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      game_url:
+        description: 'Donkey Kong Bananza — your own dump link (zip/rar/7z/tar with exefs+romfs, or a .nup; clear it to skip)'
+        required: false
+        default: ''
+        type: string
+      site_url:
+        description: 'Existing page on the site to replace its download links (optional, e.g. https://ninten2.ir/downloads/donkey-kong-bananza)'
+        required: false
+        type: string
+      prod_keys_url:
+        description: 'prod.keys link (prefilled with the site page; not used when the PROD_KEYS secret is set)'
+        required: false
+        default: 'https://ninten2.ir/emulators/switch-firmware-keys/download/22'
+        type: string
+      platform:
+        description: '🎮 پلتفرم عنوان'
+        required: false
+        default: 'Nintendo Switch'
+        type: choice
+        options:
+          - 'Nintendo Switch'
+          - 'Homebrew'
+          - 'Nintendo Switch 2'
+      force_reupload:
+        description: 'Force uploading the archive parts again (skip reusing files already on the cloud)'
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  # ---------------------------------------------------------------- 1. download Ounce2NX + game dump
+  prepare:
+    name: 📥 Download Ounce2NX + game dump
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 🔎 Locate the Bananza pipeline scripts
+        shell: bash
+        run: |
+          DIR=""
+          for d in scripts/youtube-downloader/bananza-ports bananza-ports . scripts; do
+            if [ -f "$d/download_game.cjs" ] && [ -f "$d/build_nsp.cjs" ]; then DIR="$d"; break; fi
+          done
+          if [ -z "$DIR" ]; then
+            echo "❌ The bananza-ports folder was not found in this repository."
+            echo "   Copy scripts/youtube-downloader/bananza-ports (and shank-ports) next to this repo's sync_games.cjs."
+            exit 1
+          fi
+          echo "BAN_DIR=$DIR" >> "$GITHUB_ENV"
+          echo "📁 Using the Bananza pipeline scripts from: $DIR"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install download tools (aria2, 7z, unrar, zip, unzip)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y aria2 p7zip-full unrar zip unzip || sudo apt-get install -y aria2 p7zip-full unrar-free zip unzip
+          pip install gdown || pip3 install gdown || true
+
+      - name: Download Ounce2NX source + toolkit + game dump
+        env:
+          URL: ${{ github.event.inputs.game_url }}
+        run: |
+          node "$BAN_DIR/download_game.cjs" --port bananza --url "$URL" --out build/inputs/bananza
+
+      - name: 📦 Upload prepared inputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bananza-input
+          path: build/inputs/bananza
+          compression-level: 0
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------- 2. build the NSP (Ounce2NX)
+  build:
+    name: 🔧 Build NSP (Ounce2NX pack-game)
+    needs: prepare
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 🔎 Locate the Bananza pipeline scripts
+        shell: bash
+        run: |
+          DIR=""
+          for d in scripts/youtube-downloader/bananza-ports bananza-ports . scripts; do
+            if [ -f "$d/build_nsp.cjs" ] && [ -f "$d/download_game.cjs" ]; then DIR="$d"; break; fi
+          done
+          if [ -z "$DIR" ]; then
+            echo "❌ The bananza-ports folder was not found in this repository."
+            exit 1
+          fi
+          echo "BAN_DIR=$DIR" >> "$GITHUB_ENV"
+          echo "SHANK_DIR=$(dirname "$DIR")/shank-ports" >> "$GITHUB_ENV"
+          echo "📁 Using the Bananza pipeline scripts from: $DIR"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install tools (7z, zip, unzip, python3-venv)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y p7zip-full zip unzip python3-venv python3-pip aria2
+
+      - name: Download prepared inputs
+        uses: actions/download-artifact@v4
+        with:
+          name: bananza-input
+          path: inputs/bananza
+
+      - name: Check the dump link was given
+        shell: bash
+        run: |
+          if [ ! -f inputs/bananza/input.json ]; then
+            echo "::error::inputs/bananza/input.json is missing (the prepare job failed)"
+            exit 1
+          fi
+          if node -e "process.exit(require('./inputs/bananza/input.json').skip ? 0 : 1)"; then
+            echo "⏭️  No game dump link given, skipping the build."
+            echo "SKIP_BUILD=1" >> "$GITHUB_ENV"
+          fi
+          cat inputs/bananza/input.json
+
+      - name: Prepare prod.keys (PROD_KEYS secret, else the site link)
+        if: env.SKIP_BUILD != '1'
+        shell: bash
+        env:
+          PROD_KEYS_B64: ${{ secrets.PROD_KEYS_B64 }}
+          PROD_KEYS: ${{ secrets.PROD_KEYS }}
+          PROD_KEYS_URL: ${{ github.event.inputs.prod_keys_url }}
+        run: |
+          if [ -n "$PROD_KEYS_B64" ]; then
+            printf '%s' "$PROD_KEYS_B64" | base64 -d > prod.keys
+            echo "prod.keys written from secret PROD_KEYS_B64"
+          elif [ -n "$PROD_KEYS" ]; then
+            printf '%s' "$PROD_KEYS" > prod.keys
+            echo "prod.keys written from secret PROD_KEYS"
+          else
+            url="${PROD_KEYS_URL:-https://ninten2.ir/emulators/switch-firmware-keys/download/22}"
+            node "$SHANK_DIR/fetch_keys.cjs" --url "$url" --out prod.keys
+          fi
+          if [ ! -s prod.keys ]; then
+            echo "::error::prod.keys is missing (secret empty and the site link did not give a keys file)"
+            exit 1
+          fi
+
+      - name: Preflight (tools + inputs)
+        if: env.SKIP_BUILD != '1'
+        shell: bash
+        run: |
+          echo "BAN_DIR=$BAN_DIR"
+          find inputs/bananza -maxdepth 3 -type d | head -40
+          test -f inputs/bananza/ounce/scripts/pack-game.py
+          test -f inputs/bananza/toolkit/build/o2n-game.nso
+          test -f inputs/bananza/toolkit/build/Ounce2NX.nro
+          find inputs/bananza/toolkit -name hacbrewpack -type f | grep -q . || { echo "::error::hacbrewpack missing in the toolkit"; exit 1; }
+          echo "node: $(node --version), python: $(python3 --version)"
+
+      - name: Build Donkey Kong Bananza NSP
+        if: env.SKIP_BUILD != '1'
+        shell: bash
+        run: |
+          set -o pipefail
+          node "$BAN_DIR/build_nsp.cjs" --port bananza --input inputs/bananza --keys prod.keys \
+            --work work/bananza --out out/bananza 2>&1 | tee build-bananza.log
+
+      - name: 📦 Upload Donkey Kong Bananza NSP
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bananza-nsp
+          path: out/bananza
+          compression-level: 0
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------- 3. publish like sync_games
+  publish:
+    name: ☁️ Direct host + site (IGN data)
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      SITE_URL: ${{ vars.SITE_URL || secrets.SITE_URL }}
+      SYNC_API_TOKEN: ${{ secrets.SYNC_API_TOKEN || vars.SYNC_API_TOKEN }}
+      HOST_UPLOAD_URL: ${{ secrets.HOST_UPLOAD_URL }}
+      HOST_UPLOAD_TOKEN: ${{ secrets.HOST_UPLOAD_TOKEN }}
+      HOST_UPLOAD_CONCURRENCY: ${{ vars.HOST_UPLOAD_CONCURRENCY || '8' }}
+      HOST_UPLOAD_PRIMARY: ${{ vars.HOST_UPLOAD_PRIMARY || 'true' }}
+      ZIP_PASSWORD: ${{ vars.ZIP_PASSWORD || secrets.ZIP_PASSWORD }}
+      FORCE_REUPLOAD: ${{ github.event.inputs.force_reupload }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 🔎 Locate the Bananza pipeline scripts
+        shell: bash
+        run: |
+          DIR=""
+          for d in scripts/youtube-downloader/bananza-ports bananza-ports . scripts; do
+            if [ -f "$d/publish_port.cjs" ] && [ -f "$d/download_game.cjs" ]; then DIR="$d"; break; fi
+          done
+          if [ -z "$DIR" ]; then
+            echo "❌ The bananza-ports folder was not found in this repository."
+            exit 1
+          fi
+          echo "BAN_DIR=$DIR" >> "$GITHUB_ENV"
+          echo "📁 Using the Bananza pipeline scripts from: $DIR"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install archive tools (rar, 7z, zip)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rar unrar p7zip-full zip unzip
+
+      - name: Download built NSP
+        uses: actions/download-artifact@v4
+        with:
+          name: bananza-nsp
+          path: downloaded/bananza
+
+      - name: Publish Donkey Kong Bananza (metadata + cloud + site page)
+        env:
+          TARGET_SITE_URL: ${{ github.event.inputs.site_url }}
+          PLATFORM: ${{ github.event.inputs.platform }}
+        run: |
+          if [ ! -f downloaded/bananza/built.json ]; then echo "The NSP was not built, skipping"; exit 0; fi
+          PKG=$(node -p "require('./downloaded/bananza/built.json').package")
+          node "$BAN_DIR/publish_port.cjs" \
+            --port bananza --package "downloaded/bananza/$PKG" --out publish/bananza \
+            --platform "${PLATFORM:-Nintendo Switch}" ${TARGET_SITE_URL:+--target-site-url "$TARGET_SITE_URL"}
+
+      - name: 📋 Summary
+        if: always()
+        run: |
+          echo "### 🎮 Donkey Kong Bananza Switch Port (Ounce2NX, NSP)" >> $GITHUB_STEP_SUMMARY
+          echo "- **زمان اجرا:** $(date -u)" >> $GITHUB_STEP_SUMMARY
+          echo "- **پلتفرم:** ${{ github.event.inputs.platform }}" >> $GITHUB_STEP_SUMMARY
+          ls -la publish/* 2>/dev/null >> $GITHUB_STEP_SUMMARY || true

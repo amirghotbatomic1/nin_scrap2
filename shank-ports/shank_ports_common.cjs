@@ -331,9 +331,12 @@ function stripTopLevel(dir) {
 function extractArchive(archivePath, destDir) {
     ensureDir(destDir);
     const attempts = [];
+    // RAR: unrar first (7z fails on some RAR5 and multi-volume sets).
+    const isRar = /\.rar$/i.test(archivePath) || archiveKindByContent(archivePath) === 'rar';
+    if (isRar && whichSync('unrar')) attempts.push(['unrar', ['x', '-o+', '-y', archivePath, destDir + path.sep]]);
     if (whichSync('7z')) attempts.push(['7z', ['x', '-y', `-o${destDir}`, archivePath]]);
     if (whichSync('7za')) attempts.push(['7za', ['x', '-y', `-o${destDir}`, archivePath]]);
-    if (whichSync('unrar')) attempts.push(['unrar', ['x', '-o+', '-y', archivePath, destDir + path.sep]]);
+    if (!isRar && whichSync('unrar')) attempts.push(['unrar', ['x', '-o+', '-y', archivePath, destDir + path.sep]]);
     if (whichSync('unzip')) attempts.push(['unzip', ['-o', '-q', archivePath, '-d', destDir]]);
     if (whichSync('tar')) attempts.push(['tar', ['-xf', archivePath, '-C', destDir]]);
     if (whichSync('bsdtar')) attempts.push(['bsdtar', ['-xf', archivePath, '-C', destDir]]);
@@ -346,7 +349,14 @@ function extractArchive(archivePath, destDir) {
     if (!attempts.length) throw new Error('No archive extractor found (7z, unrar, unzip or tar)');
 
     let lastErr = null;
+    let tried = 0;
     for (const [cmd, args] of attempts) {
+        // clear any partial output of a failed extractor before the next attempt
+        if (tried++ > 0) {
+            for (const f of fs.readdirSync(destDir)) {
+                fs.rmSync(path.join(destDir, f), { recursive: true, force: true });
+            }
+        }
         try {
             execSync([cmd, ...args].map((a) => (/[\s"()]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a)).join(' '), {
                 stdio: 'ignore',
