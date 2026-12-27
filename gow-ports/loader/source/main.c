@@ -59,9 +59,12 @@ Result g_lastRet = 0;
 
 void NX_NORETURN nroEntrypointTrampoline(const ConfigEntry* entries, u64 handle, u64 entrypoint);
 
+// Inner heap used by newlib malloc (romfsInit() allocates the RomFS directory/file tables here).
+// The payload has ~476 files, whose RomFS tables need ~40 KiB, so 16 KiB was not enough and
+// romfsInit() failed with OutOfMemory -> the payload was never copied -> open(gow-nx.nro) failed.
 void __libnx_initheap(void)
 {
-    static char g_innerheap[0x4000];
+    static char g_innerheap[0x100000];
 
     extern char* fake_heap_start;
     extern char* fake_heap_end;
@@ -354,81 +357,162 @@ static void fwdMkdirs(const char *path)
     }
 }
 
-// Copies the NSP's RomFS payload (romfs:/payload/...) to the SD card on the first launch.
-// The marker file is written only at the end, so an interrupted copy is retried next time.
-static void fwdInstallPayload(void)
+// Error codes used by fwdInstallPayload() (they show up in the crash report as 2347-xxxx).
+enum {
+    InstallError_RomfsInit   = 410,
+    InstallError_SdMount     = 411,
+    InstallError_NoFileList  = 412,
+    InstallError_CopyFailed  = 413,
+    InstallError_NroMissing  = 414,
+    InstallError_MarkerWrite = 415,
+};
+
+// Appends a line to sdmc:/switch/gow-nx/loader.log (requires sdmc to be mounted).
+static void fwdLog(const char *msg)
 {
-    if (R_FAILED(romfsInit())) return;
+    int fd = open(PAYLOAD_ROOT "/loader.log", O_WRONLY | O_CREAT | O_APPEND, 0777);
+    if (fd < 0) return;
+    write(fd, msg, strlen(msg));
+    write(fd, "\n", 1);
+    close(fd);
+}
+
+// Copies one payload file from romfs:/payload/<rel> to sdmc:/switch/gow-nx/<rel>.
+static bool fwdCopyFile(const char *rel)
+{
+    static u8 copybuf[256 * 1024];
+    char src[700], dst[700];
+    snprintf(src, sizeof(src), "romfs:/payload/%s", rel);
+    snprintf(dst, sizeof(dst), PAYLOAD_ROOT "/%s", rel);
+    fwdMkdirs(dst);
+
+    int in = open(src, O_RDONLY);
+    if (in < 0) return false;
+    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0777);
+    if (out < 0) { close(in); return false; }
+
+    bool ok = true;
+    for (;;) {
+        ssize_t got = read(in, copybuf, sizeof(copybuf));
+        if (got < 0) { ok = false; break; }
+        if (got == 0) break;
+        ssize_t off = 0;
+        while (off < got) {
+            ssize_t put = write(out, copybuf + off, (size_t)(got - off));
+            if (put <= 0) { ok = false; break; }
+            off += put;
+        }
+        if (!ok) break;
+    }
+    close(out);
+    close(in);
+    if (!ok) return false;
+
+    // Make sure the whole file landed on the SD card (catches a full SD card).
+    struct stat st_in, st_out;
+    if (stat(src, &st_in) == 0 && stat(dst, &st_out) == 0 && st_in.st_size != st_out.st_size)
+        return false;
+    return true;
+}
+
+// Copies the NSP's RomFS payload (romfs:/payload/...) to the SD card on the first launch.
+// The marker file is written only after every file was copied successfully, so an interrupted
+// or failed copy is retried on the next launch. Returns 0 on success, else an InstallError_*.
+static Result fwdInstallPayload(void)
+{
+    Result rc = romfsInit();
+    if (R_FAILED(rc))
+        return MAKERESULT(Module_HomebrewLoader, InstallError_RomfsInit);
+
+    // sdmc must be mounted before touching any sdmc:/ path (including the marker check).
+    rc = fsdevMountSdmc();
+    if (R_FAILED(rc)) {
+        romfsExit();
+        return MAKERESULT(Module_HomebrewLoader, InstallError_SdMount);
+    }
+    mkdir("sdmc:/switch", 0777);
+    mkdir(PAYLOAD_ROOT, 0777);
 
     char version[64] = "1";
     fwdReadText("romfs:/payload_version", version, sizeof(version));
     char marker[256];
     snprintf(marker, sizeof(marker), PAYLOAD_ROOT "/.nsp_payload_%s", version);
     if (fwdFileExists(marker) && fwdFileExists(GOW_NRO)) {
+        fsdevUnmountAll();
         romfsExit();
-        return;
+        return 0;
     }
 
-    if (R_FAILED(fsdevMountSdmc())) {
-        romfsExit();
-        return;
-    }
-    mkdir("sdmc:/switch", 0777);
-    mkdir(PAYLOAD_ROOT, 0777);
+    fwdLog("payload install: start");
 
     int list = open("romfs:/payload_files.txt", O_RDONLY);
-    if (list >= 0) {
-        static char line[512];
-        static u8 copybuf[256 * 1024];
-        size_t len = 0;
-        u8 ch = 0;
-        bool eof = false;
-        while (!eof) {
-            ssize_t r = read(list, &ch, 1);
-            bool end = r <= 0 || ch == '\n';
-            if (r <= 0) eof = true;
-            if (!end) {
-                if (len + 1 < sizeof(line)) line[len++] = (char)ch;
+    if (list < 0) {
+        fwdLog("payload install: romfs:/payload_files.txt is missing");
+        fsdevUnmountAll();
+        romfsExit();
+        return MAKERESULT(Module_HomebrewLoader, InstallError_NoFileList);
+    }
+
+    static char line[512];
+    static u8 readbuf[8192];
+    size_t len = 0;
+    int copied = 0, failed = 0;
+    bool eof = false;
+
+    while (!eof) {
+        ssize_t got = read(list, readbuf, sizeof(readbuf));
+        if (got <= 0) { eof = true; break; }
+        for (ssize_t i = 0; i < got; i++) {
+            char ch = (char)readbuf[i];
+            if (ch != '\n') {
+                if (len + 1 < sizeof(line)) line[len++] = ch;
                 continue;
             }
+            while (len > 0 && (line[len-1] == '\r' || line[len-1] == ' ' || line[len-1] == '\t')) len--;
             line[len] = 0;
-            len = 0;
-            while (len > 0 && (line[len-1] == '\r' || line[len-1] == ' ' || line[len-1] == '\t')) line[--len] = 0;
-            if (len == 0) continue;
-
-            char src[700], dst[700];
-            snprintf(src, sizeof(src), "romfs:/payload/%s", line);
-            snprintf(dst, sizeof(dst), PAYLOAD_ROOT "/%s", line);
-            fwdMkdirs(dst);
-
-            int in = open(src, O_RDONLY);
-            if (in < 0) continue;
-            int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0777);
-            if (out >= 0) {
-                for (;;) {
-                    ssize_t got = read(in, copybuf, sizeof(copybuf));
-                    if (got <= 0) break;
-                    ssize_t off = 0;
-                    while (off < got) {
-                        ssize_t put = write(out, copybuf + off, (size_t)(got - off));
-                        if (put <= 0) break;
-                        off += put;
-                    }
+            if (len > 0) {
+                if (fwdCopyFile(line)) copied++;
+                else {
+                    failed++;
+                    if (failed <= 5) { char m[600]; snprintf(m, sizeof(m), "payload install: failed %s", line); fwdLog(m); }
                 }
-                close(out);
             }
-            close(in);
+            len = 0;
         }
-        close(list);
+    }
+    // Last line without a trailing newline.
+    if (len > 0) {
+        while (len > 0 && (line[len-1] == '\r' || line[len-1] == ' ' || line[len-1] == '\t')) len--;
+        line[len] = 0;
+        if (len > 0) {
+            if (fwdCopyFile(line)) copied++;
+            else failed++;
+        }
+    }
+    close(list);
+
+    char msg[128];
+    snprintf(msg, sizeof(msg), "payload install: done, %d copied, %d failed", copied, failed);
+    fwdLog(msg);
+
+    Result res = 0;
+    if (failed > 0 || copied == 0)
+        res = MAKERESULT(Module_HomebrewLoader, InstallError_CopyFailed);
+    else if (!fwdFileExists(GOW_NRO))
+        res = MAKERESULT(Module_HomebrewLoader, InstallError_NroMissing);
+    else {
+        int mfd = open(marker, O_WRONLY | O_CREAT | O_TRUNC, 0777);
+        if (mfd < 0)
+            res = MAKERESULT(Module_HomebrewLoader, InstallError_MarkerWrite);
+        else {
+            write(mfd, "ok", 2);
+            close(mfd);
+        }
     }
 
-    int mfd = open(marker, O_WRONLY | O_CREAT | O_TRUNC, 0777);
-    if (mfd >= 0) {
-        write(mfd, "ok", 2);
-        close(mfd);
-    }
     fsdevUnmountAll();
     romfsExit();
+    return res;
 }
 
 void loadNro(void)
@@ -481,7 +565,9 @@ void loadNro(void)
 
     if (g_nextNroPath[0] == '\0')
     {
-        fwdInstallPayload();
+        Result install_rc = fwdInstallPayload();
+        if (R_FAILED(install_rc))
+            diagAbortWithResult(install_rc);
         memcpy(g_nextNroPath, GOW_NRO, sizeof(GOW_NRO));
         memcpy(g_nextArgv,    GOW_NRO, sizeof(GOW_NRO));
     }
