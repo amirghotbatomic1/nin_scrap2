@@ -328,18 +328,38 @@ function stripTopLevel(dir) {
     return dir;
 }
 
+/** A .tar left inside destDir by an extractor that stops at the gzip layer (e.g. `7z x a.tar.gz`). */
+function unpackInnerTar(destDir) {
+    const cmd = whichSync('tar') ? 'tar' : whichSync('bsdtar') ? 'bsdtar' : null;
+    if (!cmd) return;
+    for (let i = 0; i < 2; i++) {
+        const entries = fs.readdirSync(destDir, { withFileTypes: true });
+        if (entries.length !== 1 || !entries[0].isFile() || !/\.tar$/i.test(entries[0].name)) return;
+        const inner = path.join(destDir, entries[0].name);
+        execSync(`${cmd} -xf "${inner}" -C "${destDir}"`, { stdio: 'ignore', shell: true });
+        fs.unlinkSync(inner);
+    }
+}
+
 function extractArchive(archivePath, destDir) {
     ensureDir(destDir);
     const attempts = [];
     // RAR: unrar first (7z fails on some RAR5 and multi-volume sets).
     const isRar = /\.rar$/i.test(archivePath) || archiveKindByContent(archivePath) === 'rar';
+    // tar family: tar first, because `7z x foo.tar.gz` extracts only the inner foo.tar file.
+    const headKind = archiveKindByContent(archivePath);
+    const isTarFamily = /\.(tar|tgz|tbz2?|txz|tar\.(gz|bz2|xz))$/i.test(archivePath) || headKind === 'tar' || headKind === 'gz';
     if (isRar && whichSync('unrar')) attempts.push(['unrar', ['x', '-o+', '-y', archivePath, destDir + path.sep]]);
+    if (isTarFamily) {
+        if (whichSync('tar')) attempts.push(['tar', ['-xf', archivePath, '-C', destDir]]);
+        if (whichSync('bsdtar')) attempts.push(['bsdtar', ['-xf', archivePath, '-C', destDir]]);
+    }
     if (whichSync('7z')) attempts.push(['7z', ['x', '-y', `-o${destDir}`, archivePath]]);
     if (whichSync('7za')) attempts.push(['7za', ['x', '-y', `-o${destDir}`, archivePath]]);
     if (!isRar && whichSync('unrar')) attempts.push(['unrar', ['x', '-o+', '-y', archivePath, destDir + path.sep]]);
     if (whichSync('unzip')) attempts.push(['unzip', ['-o', '-q', archivePath, '-d', destDir]]);
-    if (whichSync('tar')) attempts.push(['tar', ['-xf', archivePath, '-C', destDir]]);
-    if (whichSync('bsdtar')) attempts.push(['bsdtar', ['-xf', archivePath, '-C', destDir]]);
+    if (!isTarFamily && whichSync('tar')) attempts.push(['tar', ['-xf', archivePath, '-C', destDir]]);
+    if (!isTarFamily && whichSync('bsdtar')) attempts.push(['bsdtar', ['-xf', archivePath, '-C', destDir]]);
     if (process.platform === 'win32') {
         attempts.push([
             'powershell',
@@ -362,7 +382,10 @@ function extractArchive(archivePath, destDir) {
                 stdio: 'ignore',
                 shell: true,
             });
-            if (fs.readdirSync(destDir).length > 0) return destDir;
+            if (fs.readdirSync(destDir).length > 0) {
+                unpackInnerTar(destDir);
+                return destDir;
+            }
         } catch (e) {
             lastErr = e;
         }
