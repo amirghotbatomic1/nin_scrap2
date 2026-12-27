@@ -127,10 +127,12 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install tools (7z, zip, unzip, python3-venv)
+      - name: Install tools (7z, zip, unzip, python3-venv, zstd for NUP)
         run: |
           sudo apt-get update
           sudo apt-get install -y p7zip-full zip unzip python3-venv python3-pip aria2
+          python3 -m pip install --disable-pip-version-check -q backports.zstd
+          python3 -c "from backports import zstd; print('backports.zstd OK')"
 
       - name: Download prepared inputs
         uses: actions/download-artifact@v4

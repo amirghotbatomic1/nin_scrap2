@@ -202,6 +202,11 @@ function run_() {
             cwd: repoDir,
         });
         if (st !== 0) throw new Error('pip install of tools/shaders/requirements.txt failed.');
+        // NUP extraction and the movie/picture tools need zstd on Python < 3.14.
+        st = run(vpy, ['-m', 'pip', 'install', '--disable-pip-version-check', '-q', 'backports.zstd'], {
+            cwd: repoDir,
+        });
+        if (st !== 0) throw new Error('pip install of backports.zstd failed.');
     }
 
     // ---------------------------------------------------------------- 4. shader pack
