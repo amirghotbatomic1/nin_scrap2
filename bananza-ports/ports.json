@@ -1,0 +1,33 @@
+{
+  "bananza": {
+    "title": "Donkey Kong Bananza",
+    "folder": "bananza",
+    "version": "3.2.0",
+    "nspTitleId": "01001CD475D56000",
+    "updateVersion": "458752",
+    "moduleId": "e25c90c1c136638885659fd55bf8a03b",
+    "ounceRepo": "traumzip/Ounce2NX",
+    "ounceVersion": "0.1.7.1",
+    "ounceTag": "v0.1.7.1",
+    "ounceSourceUrl": "https://github.com/traumzip/Ounce2NX/archive/refs/tags/v0.1.7.1.tar.gz",
+    "ounceSource": "https://github.com/traumzip/Ounce2NX",
+    "toolkitUrl": "https://github.com/traumzip/Ounce2NX/releases/download/v0.1.7.1/ounce2nx-toolkit-linux-x86_64.zip",
+    "downloadUrl": "",
+    "downloadUrls": [],
+    "platformDefault": "Nintendo Switch",
+    "format": "NSP",
+    "requiredFirmware": "Switch 1 روی فریمور 23.5.0 یا بالاتر با Atmosphère و sigpatches (اورکلاک لازم است)",
+    "ignSlug": "donkey-kong-bananza",
+    "steamQuery": "",
+    "developer": "Nintendo EPD",
+    "publisherDefault": "Nintendo",
+    "releaseDate": "2025-07-17",
+    "genres": [
+      "Platformer",
+      "Action",
+      "Adventure"
+    ],
+    "description": "Donkey Kong Bananza is a 3D platformer for Nintendo Switch 2 in which Donkey Kong smashes through fully destructible layers of terrain. This release runs the game natively on Switch 1 through Ounce2NX (a native Switch 2 to Switch 1 runtime): it is built from the user's own dump of update 3.2.0 (title ID 01001CD475D56000) and comes as one installable NSP (v3.2.0) that holds the runtime, the game data, the translated shader pack, the menu picture pack and the settings app. Install it with DBI/Goldleaf/Tinfoil on Atmosphère with sigpatches. The game needs overclocking in experimental mode and is still being worked on by Ounce2NX.",
+    "brand": "ninten2.ir"
+  }
+}
