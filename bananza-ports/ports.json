@@ -28,6 +28,7 @@
       "Adventure"
     ],
     "description": "Donkey Kong Bananza is a 3D platformer for Nintendo Switch 2 in which Donkey Kong smashes through fully destructible layers of terrain. This release runs the game natively on Switch 1 through Ounce2NX (a native Switch 2 to Switch 1 runtime): it is built from the user's own dump of update 3.2.0 (title ID 01001CD475D56000) and comes as one installable NSP (v3.2.0) that holds the runtime, the game data, the translated shader pack, the menu picture pack and the settings app. Install it with DBI/Goldleaf/Tinfoil on Atmosphère with sigpatches. The game needs overclocking in experimental mode and is still being worked on by Ounce2NX.",
-    "brand": "ninten2.ir"
+    "brand": "ninten2.ir",
+    "iconUrl": "https://mario.wiki.gallery/images/4/4a/Donkey_Kong_Bananza_Final_Box_Art.png"
   }
 }

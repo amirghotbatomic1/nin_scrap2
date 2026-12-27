@@ -36,6 +36,7 @@ const {
     runCmd,
     walkFiles,
     writeResult,
+    downloadToFile,
 } = require('./bananza_ports_common.cjs');
 
 function copyDir(src, dest) {
@@ -58,6 +59,75 @@ function rmrf(p) {
 
 function flagOn(params, name) {
     return params[name] === true || params[name] === 'true' || params[name] === '';
+}
+
+const ICON_PY = `
+import os
+import sys
+from PIL import Image, ImageDraw, ImageFont
+
+# args: <game icon> <out jpeg> <brand text, empty for none>
+src, dest = sys.argv[1], sys.argv[2]
+brand = sys.argv[3].strip() if len(sys.argv) > 3 else ""
+
+S = 256
+BAR_H = 40
+
+icon = Image.open(src)
+sizes = getattr(icon, "info", {}).get("sizes")
+if sizes:
+    try:
+        icon.size = max(sizes, key=lambda s: s[0] * s[1])
+    except Exception:
+        pass
+icon = icon.convert("RGBA")
+canvas = Image.new("RGB", icon.size, (0, 0, 0))
+canvas.paste(icon, mask=icon.split()[3])
+canvas = canvas.resize((S, S), Image.LANCZOS).convert("RGBA")
+
+if brand:
+    overlay = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    d = ImageDraw.Draw(overlay)
+    d.rectangle([0, S - BAR_H, S, S], fill=(10, 12, 18, 225))
+
+    font = None
+    for font_path in (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        "/System/Library/Fonts/Supplemental/Verdana Bold.ttf",
+    ):
+        try:
+            if os.path.isfile(font_path):
+                font = ImageFont.truetype(font_path, 22)
+                break
+        except Exception:
+            pass
+    if font is None:
+        try:
+            font = ImageFont.load_default(size=22)
+        except TypeError:
+            font = ImageFont.load_default()
+
+    bbox = d.textbbox((0, 0), brand, font=font)
+    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    tx = (S - tw) // 2 - bbox[0]
+    ty = S - BAR_H + (BAR_H - th) // 2 - bbox[1]
+    d.text((tx + 1, ty + 1), brand, font=font, fill=(0, 0, 0, 170))
+    d.text((tx, ty), brand, font=font, fill=(255, 255, 255, 255))
+    canvas = Image.alpha_composite(canvas, overlay)
+
+out = canvas.convert("RGB")
+out.save(dest, "JPEG", quality=95, progressive=False, optimize=False, subsampling=0)
+print("icon ok", out.size, "brand:", brand or "none")
+`;
+
+function makeIcon(src, dest, workDir, brand, python) {
+    const pyFile = path.join(workDir, 'make_icon.py');
+    fs.writeFileSync(pyFile, ICON_PY);
+    const st = run(python, [pyFile, src, dest, brand || ''], { label: 'Building the icon' });
+    if (st !== 0 || !fs.existsSync(dest) || fs.statSync(dest).size <= 1000) {
+        throw new Error('Could not make the icon (needs Python with Pillow).');
+    }
 }
 
 /** Runs a command with inherited stdio; returns the exit status. */
@@ -101,7 +171,7 @@ function mainModuleId(exefsDir) {
     }
 }
 
-function run_() {
+async function run_() {
     const params = parseArgs();
     const portId = params.port || 'bananza';
     const cfg = portConfig(portId);
@@ -203,10 +273,10 @@ function run_() {
         });
         if (st !== 0) throw new Error('pip install of tools/shaders/requirements.txt failed.');
         // NUP extraction and the movie/picture tools need zstd on Python < 3.14.
-        st = run(vpy, ['-m', 'pip', 'install', '--disable-pip-version-check', '-q', 'backports.zstd'], {
+        st = run(vpy, ['-m', 'pip', 'install', '--disable-pip-version-check', '-q', 'backports.zstd', 'Pillow'], {
             cwd: repoDir,
         });
-        if (st !== 0) throw new Error('pip install of backports.zstd failed.');
+        if (st !== 0) throw new Error('pip install of backports.zstd/Pillow failed.');
     }
 
     // ---------------------------------------------------------------- 4. shader pack
@@ -278,10 +348,28 @@ function run_() {
         }
     }
 
+    // ---------------------------------------------------------------- 5b. home-screen icon (branded with the site name)
+    let brandedIcon = null;
+    if (cfg.iconUrl) {
+        const ext = path.extname(new URL(cfg.iconUrl).pathname || '.png') || '.png';
+        const iconSrc = path.join(workDir, 'port-icon' + ext);
+        if (!fs.existsSync(iconSrc)) {
+            console.log('    📥 Downloading the icon source...');
+            await downloadToFile(cfg.iconUrl, iconSrc);
+        }
+        brandedIcon = path.join(workDir, 'icon-branded.jpg');
+        const brand = params['no-branding'] === true || params['no-branding'] === 'true' ? '' : cfg.brand || '';
+        makeIcon(iconSrc, brandedIcon, workDir, brand, vpy);
+    }
+
     // ---------------------------------------------------------------- 6. local.ini + pack-game
     const localIni = [];
     localIni.push(`exefs = ${exefsDir}`);
-    if (params.icon && fs.existsSync(String(params.icon))) localIni.push(`icon = ${path.resolve(String(params.icon))}`);
+    if (params.icon && fs.existsSync(String(params.icon))) {
+        localIni.push(`icon = ${path.resolve(String(params.icon))}`);
+    } else if (brandedIcon && fs.existsSync(brandedIcon)) {
+        localIni.push(`icon = ${brandedIcon}`);
+    }
     if (fs.existsSync(shaderPack)) localIni.push(`shader_pack = ${shaderPack}`);
     if (fs.existsSync(moviePack)) localIni.push(`movie_pack = ${moviePack}`);
     if (fs.existsSync(picturesPack)) localIni.push(`pictures = ${picturesPack}`);
@@ -325,7 +413,10 @@ function run_() {
 }
 
 try {
-    run_();
+    run_().catch((err) => {
+        console.error(`\n❌ ${err.message}`);
+        process.exit(1);
+    });
 } catch (err) {
     console.error(`\n❌ ${err.message}`);
     process.exit(1);
