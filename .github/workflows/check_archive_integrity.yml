@@ -70,7 +70,6 @@ jobs:
                 href.includes('/downloads/file/') ||
                 href.match(/\.(zip|rar|7z|part\d+\.rar|001|nsp|xci|nsz)(\?.*)?$/i) ||
                 href.includes('dl.') ||
-                href.includes('abrehamrahi.ir')
               )) {
                 let absoluteUrl = href;
                 if (href.startsWith('/')) {

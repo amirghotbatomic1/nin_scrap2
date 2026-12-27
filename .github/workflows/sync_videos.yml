@@ -20,7 +20,7 @@ jobs:
           python-version: '3.11'
           cache: 'pip'
 
-      - name: Setup Node.js (for AbreHamrahi Uploader)
+      - name: Setup Node.js (for Host Uploader)
         uses: actions/setup-node@v4
         with:
           node-version: '20'
@@ -44,7 +44,6 @@ jobs:
         env:
           SITE_URL: ${{ secrets.SITE_URL }}
           SYNC_API_TOKEN: ${{ secrets.SYNC_API_TOKEN }}
-          ABREHAMRAHI_REFRESH_TOKEN: ${{ secrets.ABREHAMRAHI_REFRESH_TOKEN }}
           HOST_UPLOAD_URL: ${{ secrets.HOST_UPLOAD_URL }}
           HOST_UPLOAD_TOKEN: ${{ secrets.HOST_UPLOAD_TOKEN }}
           HOST_UPLOAD_CONCURRENCY: ${{ vars.HOST_UPLOAD_CONCURRENCY || '8' }}

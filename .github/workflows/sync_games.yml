@@ -1,4 +1,4 @@
-name: 🎮 Switch Games to AbreHamrahi Sync Worker
+name: 🎮 Switch Games to Direct Host Sync Worker
 
 on:
   schedule:
@@ -41,7 +41,7 @@ on:
 
 jobs:
   sync-games:
-    name: 🚀 Download Switch ROM & Upload to AbreHamrahi
+    name: 🚀 Download Switch ROM & Upload to Direct Host
     runs-on: ubuntu-latest
     timeout-minutes: 180
 
@@ -79,7 +79,6 @@ jobs:
         env:
           SITE_URL: ${{ vars.SITE_URL || secrets.SITE_URL }}
           SYNC_API_TOKEN: ${{ secrets.SYNC_API_TOKEN || vars.SYNC_API_TOKEN }}
-          ABREHAMRAHI_REFRESH_TOKEN: ${{ secrets.ABREHAMRAHI_REFRESH_TOKEN }}
           HOST_UPLOAD_URL: ${{ secrets.HOST_UPLOAD_URL }}
           HOST_UPLOAD_TOKEN: ${{ secrets.HOST_UPLOAD_TOKEN }}
           HOST_UPLOAD_CONCURRENCY: ${{ vars.HOST_UPLOAD_CONCURRENCY || '8' }}

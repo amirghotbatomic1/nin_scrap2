@@ -1,4 +1,4 @@
-name: 🕹️ Nintendo Switch Emulators to AbreHamrahi Sync Worker
+name: 🕹️ Nintendo Switch Emulators Sync Worker
 
 on:
   # schedule:
@@ -12,7 +12,7 @@ on:
 
 jobs:
   sync-emulators:
-    name: 🚀 Download Switch Emulators & Upload to AbreHamrahi Cloud
+    name: 🚀 Download Switch Emulators & Upload to Direct Host
     runs-on: ubuntu-latest
     timeout-minutes: 90
 
@@ -34,7 +34,6 @@ jobs:
         env:
           SITE_URL: ${{ secrets.SITE_URL }}
           SYNC_API_TOKEN: ${{ secrets.SYNC_API_TOKEN }}
-          ABREHAMRAHI_REFRESH_TOKEN: ${{ secrets.ABREHAMRAHI_REFRESH_TOKEN }}
           HOST_UPLOAD_URL: ${{ secrets.HOST_UPLOAD_URL }}
           HOST_UPLOAD_TOKEN: ${{ secrets.HOST_UPLOAD_TOKEN }}
           HOST_UPLOAD_CONCURRENCY: ${{ vars.HOST_UPLOAD_CONCURRENCY || '8' }}

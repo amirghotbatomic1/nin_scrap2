@@ -1,4 +1,4 @@
-name: 🎮 Shank 1 & 2 Switch Ports (build NSP + AbreHamrahi + site)
+name: 🎮 Shank 1 & 2 Switch Ports (build NSP + direct host + site)
 
 # Builds the native Switch ports of Shank and Shank 2 from YOUR game files and
 # publishes them like the sync_games worker does:
@@ -8,11 +8,11 @@ name: 🎮 Shank 1 & 2 Switch Ports (build NSP + AbreHamrahi + site)
 #   3. build (windows): runs the NX Porting Kit pipeline (installer page code + hacBrewPack),
 #      takes prod.keys from the site page if the Secret is not set, and produces one NSP per game
 #   4. publish (ubuntu): IGN/Steam metadata + screenshots + trailer, password-protected
-#      archive parts on AbreHamrahi Cloud, and the game page on the site
+#      archive parts on the direct host, and the game page on the site
 #
 # prod.keys: the PROD_KEYS secret is optional — without it the workflow downloads the keys zip from
 # the site page (https://ninten2.ir/emulators/switch-firmware-keys/download/22, prod_keys_22.5.zip).
-# Secrets: SITE_URL, SYNC_API_TOKEN, ABREHAMRAHI_REFRESH_TOKEN, ZIP_PASSWORD (+ optional PROD_KEYS / PROD_KEYS_B64)
+# Secrets: SITE_URL, SYNC_API_TOKEN, HOST_UPLOAD_URL, HOST_UPLOAD_TOKEN, ZIP_PASSWORD (+ optional PROD_KEYS / PROD_KEYS_B64)
 
 on:
   workflow_dispatch:
@@ -266,14 +266,13 @@ jobs:
 
   # ---------------------------------------------------------------- 3. publish like sync_games
   publish:
-    name: ☁️ AbreHamrahi + site (IGN data)
+    name: ☁️ Direct host + site (IGN data)
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 180
     env:
       SITE_URL: ${{ vars.SITE_URL || secrets.SITE_URL }}
       SYNC_API_TOKEN: ${{ secrets.SYNC_API_TOKEN || vars.SYNC_API_TOKEN }}
-      ABREHAMRAHI_REFRESH_TOKEN: ${{ secrets.ABREHAMRAHI_REFRESH_TOKEN }}
       HOST_UPLOAD_URL: ${{ secrets.HOST_UPLOAD_URL }}
       HOST_UPLOAD_TOKEN: ${{ secrets.HOST_UPLOAD_TOKEN }}
       HOST_UPLOAD_CONCURRENCY: ${{ vars.HOST_UPLOAD_CONCURRENCY || '8' }}

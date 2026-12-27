@@ -1,4 +1,4 @@
-name: 🚀 Upload Switch ROM to AbreHamrahi
+name: 🚀 Upload Switch ROM to Direct Host
 
 on:
   workflow_dispatch:
@@ -37,7 +37,7 @@ on:
 
 jobs:
   download-and-upload:
-    name: ⚡ Download, Split (2GB RAR) & Upload to Hamrahi
+    name: ⚡ Download, Split (2GB RAR) & Upload to Direct Host
     runs-on: ubuntu-latest
     timeout-minutes: 180
 
@@ -149,10 +149,9 @@ jobs:
           fi
           unrar t $PASS_ARG "$FIRST_PART"
 
-      - name: ☁️ Upload All Parts to AbreHamrahi Cloud
+      - name: ☁️ Upload All Parts to Direct Host
         id: upload_step
         env:
-          ABREHAMRAHI_REFRESH_TOKEN: ${{ secrets.ABREHAMRAHI_REFRESH_TOKEN }}
           HOST_UPLOAD_URL: ${{ secrets.HOST_UPLOAD_URL }}
           HOST_UPLOAD_TOKEN: ${{ secrets.HOST_UPLOAD_TOKEN }}
           HOST_UPLOAD_CONCURRENCY: ${{ vars.HOST_UPLOAD_CONCURRENCY || '8' }}
@@ -183,7 +182,6 @@ jobs:
               echo "--------------------------------------------------------"
               echo "🚀 Uploading Part: $PART_NAME"
               
-              node hamrahi_uploader.cjs --file "$part_file" --folder "$FOLDER_PATH" --name "$PART_NAME" --concurrency 4
               HOST_FILE_ARGS+=(--file "$part_file")
               echo "- **فایل:** \`$PART_NAME\`" >> $SUMMARY_FILE
             fi
@@ -199,7 +197,7 @@ jobs:
         run: |
           echo "### 🎮 انتشار خودکار بازی نینتندو سوییچ با موفقیت انجام شد!" >> $GITHUB_STEP_SUMMARY
           echo "- **نام بازی:** ${{ github.event.inputs.game_title }}" >> $GITHUB_STEP_SUMMARY
-          echo "- **مسیر پوشه در همراهی:** ${{ github.event.inputs.folder_path }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **مسیر پوشه در سرور FTP:** ${{ github.event.inputs.folder_path }}" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "#### 📦 لیست پارت‌ها:" >> $GITHUB_STEP_SUMMARY
           if [ -f "$GITHUB_WORKSPACE/upload_summary.txt" ]; then
