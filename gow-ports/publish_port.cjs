@@ -3,14 +3,14 @@
 /**
  * Step 3 of the God of War Collection Switch port pipeline (same flow as shank-ports/publish_port.cjs):
  *   1. game metadata (IGN first; Steam optional; curated values from ports.json as fallback)
- *   2. the built SD package ZIP is packed into password-protected archive parts (950 MB each, .partN.rar)
+ *   2. the built SD package ZIP is packed into password-protected archive parts (2 GB each, .partN.rar)
  *   3. every part is uploaded to the FTP/host upload API (<Platform>/<Game>/Base_Game/)
  *   4. metadata + public links are sent to the site API (/api/v1/games/queue/complete),
  *      which creates or updates the game page
  *
  * Usage:
- *   node publish_port.cjs --port gow --package out/gow/God_of_War_Collection_Homebrew_Port.zip \
- *        --out publish/gow --password "<zip password>" [--platform "Homebrew"] [--target-site-url <page url>]
+ *   node publish_port.cjs --port gow --package out/gow/God_of_War_Collection_Nintendo_Switch_Port.zip \
+ *        --out publish/gow --password "<zip password>" --part-size-mb 2048 [--platform "Homebrew"] [--target-site-url <page url>]
  */
 
 const fs = require('fs');
@@ -439,7 +439,7 @@ async function run() {
     const apiBaseUrl = (siteUrlRaw.startsWith('http') ? siteUrlRaw : `https://${siteUrlRaw}`).replace(/\/$/, '');
     const syncToken = params['api-token'] || process.env.SYNC_API_TOKEN || '';
     const password = params.password || params['zip-password'] || process.env.ZIP_PASSWORD || '';
-    const partSizeMb = parseInt(params['part-size-mb'] || '950', 10) || 950;
+    const partSizeMb = parseInt(params['part-size-mb'] || '2048', 10) || 2048;
     const platform = params.platform || cfg.platformDefault || 'Nintendo Switch';
     const targetSiteUrl = params['target-site-url'] || null;
     const force = params.force === true || process.env.FORCE_REUPLOAD === 'true';

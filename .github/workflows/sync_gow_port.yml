@@ -1,19 +1,15 @@
-name: 🎮 God of War Collection Switch Port (build NSP + direct host + site)
+name: 🎮 God of War Collection Switch Port (SD package + direct host + site)
 
 # Builds the native Switch port of God of War Collection (God of War + God of War II) as an
-# installable NSP, like the Shank pipeline, and publishes it the same way sync_games does:
+# SD-card package ZIP, like the Shank pipeline, and publishes it the same way sync_games does:
 #   1. prepare (ubuntu): downloads the port release (gerisson1996/gow-collection-nx v1.4) and the
 #      user's PCSA00126 game files (prefilled archive.org link), extracts both
-#   2. loader (ubuntu container devkitA64): builds the NSP's ExeFS loader (gow-ports/loader). On the
-#      first launch it copies the NSP's RomFS payload to sdmc:/switch/gow-nx/ and starts gow-nx.nro
-#      as an application (full memory)
-#   3. build (windows): creates the NSP with NX Porting Kit's hacBrewPack (ExeFS loader + RomFS SD
-#      tree + control data). prod.keys: PROD_KEYS / PROD_KEYS_B64 secret, else the site keys link
-#   4. publish (ubuntu): IGN metadata + screenshots + trailer, password-protected archive parts on
-#      the direct host (Nintendo_Switch/God_of_War_Collection/Base_Game/), and the game page
+#   2. build (ubuntu): assembles the SD tree (switch/gow-nx/...) and zips it
+#   3. publish (ubuntu): IGN metadata + screenshots + trailer, password-protected archive parts
+#      (2 GB each) on the direct host (Nintendo_Switch/God_of_War_Collection/Base_Game/),
+#      and the game page
 #
 # Secrets: SITE_URL, SYNC_API_TOKEN, HOST_UPLOAD_URL, HOST_UPLOAD_TOKEN, ZIP_PASSWORD
-#          (+ optional PROD_KEYS / PROD_KEYS_B64)
 
 on:
   workflow_dispatch:
@@ -31,11 +27,6 @@ on:
       site_url:
         description: 'Existing page on the site to replace its download links (optional, e.g. https://ninten2.ir/downloads/god-of-war-collection)'
         required: false
-        type: string
-      prod_keys_url:
-        description: 'prod.keys link (prefilled with the site page; not used when the PROD_KEYS secret is set)'
-        required: false
-        default: 'https://ninten2.ir/emulators/switch-firmware-keys/download/22'
         type: string
       platform:
         description: '🎮 پلتفرم عنوان'
@@ -66,7 +57,7 @@ jobs:
         run: |
           DIR=""
           for d in scripts/youtube-downloader/gow-ports gow-ports . scripts; do
-            if [ -f "$d/download_game.cjs" ] && [ -f "$d/build_nsp.cjs" ]; then DIR="$d"; break; fi
+            if [ -f "$d/download_game.cjs" ] && [ -f "$d/build_package.cjs" ]; then DIR="$d"; break; fi
           done
           if [ -z "$DIR" ]; then
             echo "❌ The gow-ports folder was not found in this repository."
@@ -102,56 +93,11 @@ jobs:
           compression-level: 0
           if-no-files-found: warn
 
-  # ---------------------------------------------------------------- 2. build the NSP loader (devkitA64)
-  loader:
-    name: 🧩 Build NSP loader (devkitA64)
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    container:
-      image: devkitpro/devkita64:latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: 🔎 Locate the loader sources
-        shell: bash
-        run: |
-          DIR=""
-          for d in scripts/youtube-downloader/gow-ports gow-ports . scripts; do
-            if [ -f "$d/loader/Makefile" ] && [ -f "$d/loader/source/main.c" ]; then DIR="$d/loader"; break; fi
-          done
-          if [ -z "$DIR" ]; then
-            echo "❌ The gow-ports/loader folder was not found in this repository."
-            exit 1
-          fi
-          echo "LOADER_DIR=$DIR" >> "$GITHUB_ENV"
-          echo "📁 Using the loader sources from: $DIR"
-
-      - name: Build gow-nx-loader (NSO + NPDM)
-        shell: bash
-        run: |
-          set -euo pipefail
-          export DEVKITPRO="${DEVKITPRO:-/opt/devkitpro}"
-          export DEVKITA64="${DEVKITA64:-$DEVKITPRO/devkitA64}"
-          cd "$LOADER_DIR"
-          make RELEASE=1 -j"$(nproc)"
-          ls -la build
-          mkdir -p "$GITHUB_WORKSPACE/out/loader"
-          cp build/gow-nx-loader.nso "$GITHUB_WORKSPACE/out/loader/main"
-          cp build/gow-nx-loader.npdm "$GITHUB_WORKSPACE/out/loader/main.npdm"
-          ls -la "$GITHUB_WORKSPACE/out/loader"
-
-      - name: 📦 Upload loader (ExeFS main + main.npdm)
-        uses: actions/upload-artifact@v4
-        with:
-          name: gow-loader
-          path: out/loader
-          if-no-files-found: error
-
-  # ---------------------------------------------------------------- 3. build the NSP (Windows, hacBrewPack)
+  # ---------------------------------------------------------------- 2. build the SD package (ZIP)
   build:
-    name: 🔧 Build NSP (hacBrewPack)
-    needs: [prepare, loader]
-    runs-on: windows-latest
+    name: 🔧 Build SD package (zip)
+    needs: [prepare]
+    runs-on: ubuntu-latest
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@v4
@@ -161,46 +107,23 @@ jobs:
         run: |
           DIR=""
           for d in scripts/youtube-downloader/gow-ports gow-ports . scripts; do
-            if [ -f "$d/build_nsp.cjs" ] && [ -f "$d/download_game.cjs" ]; then DIR="$d"; break; fi
+            if [ -f "$d/build_package.cjs" ] && [ -f "$d/download_game.cjs" ]; then DIR="$d"; break; fi
           done
           if [ -z "$DIR" ]; then
             echo "❌ The gow-ports folder was not found in this repository."
             exit 1
           fi
           echo "GOW_DIR=$DIR" >> "$GITHUB_ENV"
-          echo "SHANK_DIR=$(dirname "$DIR")/shank-ports" >> "$GITHUB_ENV"
           echo "📁 Using the God of War port scripts from: $DIR"
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '20'
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - name: Install Pillow (icon for control.nacp)
-        run: python -m pip install --upgrade pillow
-
-      - name: Prepare output folders
-        shell: pwsh
-        run: New-Item -ItemType Directory -Force out/gow | Out-Null
-
-      - name: Cache NX Porting Kit
-        id: kit-cache
-        uses: actions/cache@v4
-        with:
-          path: kit
-          key: nxportingkit-v1.2.2-windows
-
-      - name: Download NX Porting Kit (hacbrewpack.exe)
-        if: steps.kit-cache.outputs.cache-hit != 'true'
-        shell: pwsh
+      - name: Install archive tools (zip, 7z)
         run: |
-          New-Item -ItemType Directory -Force kit | Out-Null
-          curl.exe -fL --retry 3 -o kit/NXPortingKit.zip https://github.com/zhtipu/nx-porting-kit/releases/download/v1.2.2/NXPortingKit.zip
-          Expand-Archive -LiteralPath kit/NXPortingKit.zip -DestinationPath kit -Force
-          Remove-Item kit/NXPortingKit.zip -Force
+          sudo apt-get update
+          sudo apt-get install -y p7zip-full zip unzip
 
       - name: Download prepared inputs
         uses: actions/download-artifact@v4
@@ -208,71 +131,21 @@ jobs:
           name: gow-input
           path: inputs/gow
 
-      - name: Download NSP loader
-        uses: actions/download-artifact@v4
-        with:
-          name: gow-loader
-          path: loader
-
-      - name: Prepare prod.keys (PROD_KEYS secret, else the site link)
-        shell: pwsh
-        env:
-          PROD_KEYS_B64: ${{ secrets.PROD_KEYS_B64 }}
-          PROD_KEYS: ${{ secrets.PROD_KEYS }}
-          PROD_KEYS_URL: ${{ github.event.inputs.prod_keys_url }}
+      - name: Build God of War Collection SD package
         run: |
-          if ($env:PROD_KEYS_B64) {
-            [IO.File]::WriteAllBytes("$PWD/prod.keys", [Convert]::FromBase64String($env:PROD_KEYS_B64))
-            Write-Host "prod.keys written from secret PROD_KEYS_B64"
-          } elseif ($env:PROD_KEYS) {
-            [IO.File]::WriteAllText("$PWD/prod.keys", $env:PROD_KEYS)
-            Write-Host "prod.keys written from secret PROD_KEYS"
-          } else {
-            $url = $env:PROD_KEYS_URL
-            if (-not $url) { $url = "https://ninten2.ir/emulators/switch-firmware-keys/download/22" }
-            node "$env:SHANK_DIR/fetch_keys.cjs" --url $url --out prod.keys
-          }
-          if (-not (Test-Path prod.keys)) {
-            Write-Host "::error::prod.keys is missing (secret empty and the site link did not give a keys file)"
-            exit 1
-          }
+          if [ ! -f inputs/gow/input.json ]; then echo "::error::inputs/gow/input.json missing"; exit 1; fi
+          node "$GOW_DIR/build_package.cjs" --port gow --input inputs/gow --work work/gow --out out/gow
 
-      - name: 🔎 Preflight (tools + inputs + loader)
-        shell: pwsh
-        run: |
-          Write-Host "GOW_DIR=$env:GOW_DIR"
-          Get-ChildItem inputs/gow -Recurse -Depth 1 -ErrorAction SilentlyContinue | Select-Object FullName, Length | Format-Table | Out-String | Write-Host
-          $tools = Get-ChildItem kit -Recurse -Include hacbrewpack.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
-          Write-Host "tools found: $($tools -join ', ')"
-          if (-not ($tools | Where-Object { $_ -like '*hacbrewpack.exe' })) { Write-Host "::error::hacbrewpack.exe missing in the kit"; exit 1 }
-          if (-not (Test-Path loader/main)) { Write-Host "::error::loader/main missing"; exit 1 }
-          if (-not (Test-Path loader/main.npdm)) { Write-Host "::error::loader/main.npdm missing"; exit 1 }
-          if (-not (Test-Path inputs/gow/input.json)) { Write-Host "::error::inputs/gow/input.json missing"; exit 1 }
-          Write-Host "node: $(node --version)"
-
-      - name: Build God of War Collection NSP
-        shell: pwsh
-        run: |
-          $log = "build-gow.log"
-          $j = Get-Content "inputs/gow/input.json" -Raw | ConvertFrom-Json
-          if ($j.skip) { Write-Host "No game download link, skipping"; exit 0 }
-          & node "$env:GOW_DIR/build_nsp.cjs" --port gow --input inputs/gow --loader loader --keys prod.keys --kit kit --work work/gow --out out/gow 2>&1 |
-            Tee-Object -FilePath $log | ForEach-Object { Write-Host $_ }
-          if ($LASTEXITCODE -ne 0) {
-            Get-Content $log -Tail 15 | Where-Object { $_ -match '\S' } | ForEach-Object { Write-Host "::error::$_" }
-            exit 1
-          }
-
-      - name: 📦 Upload God of War Collection NSP
+      - name: 📦 Upload God of War Collection SD package
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: gow-nsp
+          name: gow-package
           path: out/gow
           compression-level: 0
           if-no-files-found: warn
 
-  # ---------------------------------------------------------------- 4. publish like sync_games
+  # ---------------------------------------------------------------- 3. publish like sync_games
   publish:
     name: ☁️ Direct host + site (IGN data)
     needs: build
@@ -313,10 +186,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y rar unrar p7zip-full zip unzip
 
-      - name: Download built NSP
+      - name: Download built SD package
         uses: actions/download-artifact@v4
         with:
-          name: gow-nsp
+          name: gow-package
           path: downloaded/gow
 
       - name: Publish God of War Collection (metadata + cloud + site page)
@@ -324,16 +197,17 @@ jobs:
           TARGET_SITE_URL: ${{ github.event.inputs.site_url }}
           PLATFORM: ${{ github.event.inputs.platform }}
         run: |
-          if [ ! -f downloaded/gow/built.json ]; then echo "The NSP was not built, skipping"; exit 0; fi
+          if [ ! -f downloaded/gow/built.json ]; then echo "The SD package was not built, skipping"; exit 0; fi
           PKG=$(node -p "require('./downloaded/gow/built.json').package")
           node "$GOW_DIR/publish_port.cjs" \
             --port gow --package "downloaded/gow/$PKG" --out publish/gow \
+            --part-size-mb 2048 \
             --platform "${PLATFORM:-Nintendo Switch}" ${TARGET_SITE_URL:+--target-site-url "$TARGET_SITE_URL"}
 
       - name: 📋 Summary
         if: always()
         run: |
-          echo "### 🎮 God of War Collection Switch Port (NSP)" >> $GITHUB_STEP_SUMMARY
+          echo "### 🎮 God of War Collection Switch Port (SD package)" >> $GITHUB_STEP_SUMMARY
           echo "- **زمان اجرا:** $(date -u)" >> $GITHUB_STEP_SUMMARY
           echo "- **پلتفرم:** ${{ github.event.inputs.platform }}" >> $GITHUB_STEP_SUMMARY
           ls -la publish/* 2>/dev/null >> $GITHUB_STEP_SUMMARY || true

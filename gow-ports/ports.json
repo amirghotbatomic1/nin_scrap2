@@ -20,8 +20,8 @@
     ],
     "downloadSource": "https://archive.org/details/pcsa-00126",
     "platformDefault": "Nintendo Switch",
-    "format": "NSP",
-    "requiredFirmware": "Atmosphère + sigpatches",
+    "format": "ZIP",
+    "requiredFirmware": "Atmosphère + Homebrew Menu",
     "ignSlug": "god-of-war-collection",
     "steamQuery": "",
     "developer": "Santa Monica Studio",
@@ -32,7 +32,7 @@
       "Adventure",
       "Hack and Slash"
     ],
-    "description": "God of War Collection brings the original two God of War games (God of War and God of War II) to the Nintendo Switch through a native ARM64 recompilation of the PS Vita version. The port includes a launcher, a deko3d/Vulkan renderer, HD texture/video support and a mod menu. The download is an installable NSP (title ID 0177110E474F5700, v1.4): install it with DBI/Goldleaf/Tinfoil on Atmosphère with sigpatches. On the first launch it copies the game data (~3.3 GB) to sdmc:/switch/gow-nx/ on the SD card and starts the port as an application with its own HOME Menu icon.",
+    "description": "God of War Collection brings the original two God of War games (God of War and God of War II) to the Nintendo Switch through a native ARM64 recompilation of the PS Vita version. The port includes a launcher, a deko3d/Vulkan renderer, HD texture/video support and a mod menu. The download is an SD-card package (v1.4): extract `switch/gow-nx/` to the root of the SD card, then start `gow-nx.nro` from the Homebrew Menu on Atmosphère.",
     "brand": "ninten2.ir"
   }
 }
