@@ -9,7 +9,7 @@
  *      which creates or updates the game page
  *
  * Usage:
- *   node publish_port.cjs --port pokopia --package out/pokopia/Pokemon Pokopia [0100289584648000][v3.0.0].nsp \
+ *   node publish_port.cjs --port pokopia --package out/pokopia/Pokemon Pokopia [0100289584648000][v2.0.1a].nsp \
  *        --out publish/pokopia --password "<zip password>" [--platform "Homebrew"] [--target-site-url <page url>]
  */
 

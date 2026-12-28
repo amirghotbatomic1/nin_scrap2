@@ -6,7 +6,7 @@
  *   1. the Ounce2NX source at the tag pinned in ports.json (its games/pokopia profile)
  *   2. the Ounce2NX Linux toolkit of that release (runtime, settings app, hacbrewpack, npdmtool,
  *      nacptool, o2n-uam, the shader translator, ffmpeg, o2n-astc)
- *   3. the user's own dump of Pokemon Pokopia update 3.0.0 (720896): a zip/rar/7z/tar holding
+ *   3. the user's own dump of Pokemon Pokopia update 2.0.1a (655360): a zip/rar/7z/tar holding
  *      exefs + romfs (+ optional dlc/), or a .nup file
  *
  * Usage:

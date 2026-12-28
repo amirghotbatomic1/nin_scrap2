@@ -4,7 +4,7 @@ name: 🎮 Pokemon Pokopia Switch Port (Ounce2NX, NSP + direct host + site)
 # Ounce2NX (traumzip/Ounce2NX), like the Shank / God of War Collection pipelines, and publishes it
 # the same way sync_games does:
 #   1. prepare (ubuntu): downloads the Ounce2NX source + Linux toolkit of the tag in ports.json and
-#      the user's own dump of Pokopia update 3.0.0 (zip/rar/7z/tar or .nup), extracts everything
+#      the user's own dump of Pokopia update 2.0.1a (zip/rar/7z/tar or .nup), extracts everything
 #   2. build (ubuntu-22.04): builds the packed title with Ounce2NX's pack-game.py: shader pack
 #      (o2n_shextract + o2n_shbuild), movie pack, menu pictures, then hacBrewPack with prod.keys
 #      (PROD_KEYS / PROD_KEYS_B64 secret, else the site keys link)

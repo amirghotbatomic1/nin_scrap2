@@ -2,10 +2,10 @@
   "pokopia": {
     "title": "Pokemon Pokopia",
     "folder": "pokopia",
-    "version": "3.0.0",
+    "version": "2.0.1a",
     "nspTitleId": "0100289584648000",
-    "updateVersion": "720896",
-    "moduleId": "24b7f2793553d9d274609fdd0db4b90f",
+    "updateVersion": "655360",
+    "moduleId": "76a489f3bd3642fa5e18bd83d32c98ba",
     "ounceRepo": "traumzip/Ounce2NX",
     "ounceVersion": "0.1.8",
     "ounceTag": "v0.1.8",
@@ -27,7 +27,7 @@
       "Adventure",
       "Crafting"
     ],
-    "description": "Pokemon Pokopia is a life simulation game for Nintendo Switch 2 in which Ditto wakes up in a world without humans and builds a cozy new life alongside Pokemon. This release runs the game natively on Switch 1 through Ounce2NX (a native Switch 2 to Switch 1 runtime): it is built from the user's own dump of update 3.0.0 (title ID 0100289584648000) and comes as one installable NSP (v3.0.0) that holds the runtime, the game data, the translated shader pack, the menu picture pack and the settings app. Install it with DBI/Goldleaf/Tinfoil on Atmosphère with sigpatches. The game needs Switch 1 firmware 23.5.0 or newer and is still being worked on by Ounce2NX.",
+    "description": "Pokemon Pokopia is a life simulation game for Nintendo Switch 2 in which Ditto wakes up in a world without humans and builds a cozy new life alongside Pokemon. This release runs the game natively on Switch 1 through Ounce2NX (a native Switch 2 to Switch 1 runtime): it is built from the user's own dump of update 2.0.1a (title ID 0100289584648000) and comes as one installable NSP (v2.0.1a) that holds the runtime, the game data, the translated shader pack, the menu picture pack and the settings app. Install it with DBI/Goldleaf/Tinfoil on Atmosphère with sigpatches. The game needs Switch 1 firmware 23.5.0 or newer and is still being worked on by Ounce2NX.",
     "brand": "ninten2.ir",
     "iconUrl": "https://static.gameinformer.com/sites/default/files/styles/thumbnail/public/2025/09/12/2ceedf9c/Switch2_PokemonPokopia_KeyArt.jpg.webp"
   }
