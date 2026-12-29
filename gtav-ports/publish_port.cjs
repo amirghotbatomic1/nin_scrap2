@@ -9,7 +9,7 @@
  *      which creates or updates the game page
  *
  * Usage:
- *   node publish_port.cjs --port gtav --package out/gtav/Grand_Theft_Auto_V_Nintendo_Switch_Port.zip \
+ *   node publish_port.cjs --port gtav --package out/gtav/Grand_Theft_Auto_V_Homebrew_Port.zip \
  *        --out publish/gtav --password "<zip password>" --part-size-mb 2048 [--platform "Homebrew"] [--target-site-url <page url>]
  */
 

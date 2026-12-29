@@ -1,23 +1,21 @@
 #!/usr/bin/env node
 
 /**
- * Step 1 of the Grand Theft Auto V (gtav-nx) Switch port pipeline: fetch the user's own game files
- * and build the unpacked gtav-data folder (game/, update/, user/) that gtav-nx's build.sh expects.
+ * Step 1 of the Grand Theft Auto V (gtav-nx) Switch port pipeline: prepare the inputs.
+ *
+ *   1. the gtav-nx source at the tag pinned in ports.json (LoLrD/gtav-nx, built with Docker)
+ *   2. the user's own Xbox 360 GTA V: the Install disc (disc 1), the Play disc (disc 2) and
+ *      Title Update 27 (update.rpf + default.xexp), either as .iso files + the update package,
+ *      or already unpacked as the folders game, update and user
  *
  * Usage:
- *   node download_game.cjs --port gtav --out build/inputs/gtav
- *   node download_game.cjs --port gtav --url "<archive.org / Drive / MEGA link>" --out build/inputs/gtav
- *   node download_game.cjs --port gtav --file <local archive/folder> --out build/inputs/gtav
+ *   node download_game.cjs --port gtav --url "<game files link>" --out build/inputs/gtav
+ *   node download_game.cjs --port gtav --file <folder / zip with the game files> --out build/inputs/gtav
+ *   node download_game.cjs --port gtav --port-url "<source tgz>" ... --out build/inputs/gtav
  *
- * Default source: https://archive.org/details/gtav-x360 (GTA V Xbox 360 + TU27 + DLCs, XEX layout).
- * The archive holds the Play disc files (default.xex, *.rpf, sfx/), the Install disc's four STFS
- * part packages (545408A700000000..003), Title Update 27 (tu00000009_00000000) and the DLC packages.
- *
- * What it makes inside <out>/data:
- *   game/    default.xex, default.xexp, common.rpf, xbox360a.rpf, xbox360b.rpf, audio_rel.rpf, sfx/...
- *   update/  update.rpf (Title Update 27, 56,389,632 bytes)
- *   user/0000000000000000/545408A7/00000002/545408A70000000N/partN.rpf (N = 0..3)
- * and <out>/dlc with the DLC packages. Writes <out>/input.json.
+ * Handles: direct HTTP(S) links, Google Drive file links and MEGA links (megadl).
+ * Archives (.zip/.rar/.7z/.tar) are extracted and deleted afterwards to free disk space.
+ * Writes <out>/input.json with the relative paths of the gtav-nx source and the game files.
  */
 
 const fs = require('fs');
@@ -29,22 +27,19 @@ const {
     portConfig,
     formatBytes,
     ensureDir,
-    sanitizeFilename,
     whichSync,
     httpGetText,
     downloadFast,
+    downloadToFile,
     isArchiveName,
     archiveKindByContent,
     extractArchive,
     extractNested,
     stripTopLevel,
     walkFiles,
+    sanitizeFilename,
     writeResult,
-    looksLikeStfs,
-    moveDir,
 } = require('./gtav_ports_common.cjs');
-
-const SB = 1024 * 1024 * 1024;
 
 function googleDriveId(url) {
     const patterns = [
@@ -60,20 +55,53 @@ function googleDriveId(url) {
     return null;
 }
 
-async function resolveDownload(url, dir, cfg) {
+async function downloadGoogleDrive(id, dir, nameHint) {
+    if (whichSync('gdown')) {
+        const target = path.join(dir, nameHint || `${id}.bin`);
+        try {
+            execSync(`gdown --id "${id}" -O "${target}" --fuzzy`, { stdio: 'inherit' });
+            if (fs.existsSync(target) && fs.statSync(target).size > 1024) {
+                return target;
+            }
+        } catch (e) {
+            console.warn(`    ⚠️ gdown failed (${e.message}), trying the browser download endpoint...`);
+        }
+    }
+
+    const base = 'https://drive.usercontent.google.com/download';
+    const uc = `${base}?id=${id}&export=download&confirm=t`;
+    const probe = await httpGetText(uc, { timeoutMs: 120000 });
+    const finalName = sanitizeFilename(nameHint || `${id}.bin`);
+    const target = path.join(dir, finalName);
+
+    const looksLikeHtml = /<html|<!doctype html/i.test(probe.text.slice(0, 400));
+    if (probe.status === 200 && !looksLikeHtml) {
+        fs.writeFileSync(target, probe.body);
+        return target;
+    }
+
+    const action = (probe.text.match(/<form[^>]*action="([^"]+)"/i) || [])[1];
+    const inputs = [...probe.text.matchAll(/<input[^>]*name="([^"]+)"[^>]*value="([^"]*)"/gi)];
+    if (action && inputs.length) {
+        const params = new URLSearchParams();
+        for (const [, k, v] of inputs) params.append(k, v.replace(/&amp;/g, '&'));
+        const dlUrl = `${action.replace(/&amp;/g, '&')}?${params.toString()}`;
+        console.log(`    📥 Google Drive confirm token found, downloading...`);
+        return (
+            await downloadToFile(dlUrl, target, {
+                onProgress: (p) => console.log(`    ⏳ ${p.percent}% (${formatBytes(p.downloaded)})`),
+            })
+        ).path;
+    }
+
+    throw new Error('Google Drive did not return the file (is the link shared with "anyone with the link"?).');
+}
+
+async function resolveDownload(url, dir, nameHintFallback) {
     const driveId = googleDriveId(url);
     if (driveId) {
-        if (whichSync('gdown')) {
-            const target = path.join(dir, `${sanitizeFilename(cfg.title)} (${driveId}).zip`);
-            console.log('    🔗 Google Drive link detected, downloading with gdown...');
-            try {
-                execSync(`gdown --id "${driveId}" -O "${target}" --fuzzy`, { stdio: 'inherit' });
-                if (fs.existsSync(target) && fs.statSync(target).size > 4096) return target;
-            } catch (e) {
-                console.warn(`    ⚠️ gdown failed: ${e.message}`);
-            }
-        }
-        throw new Error('Google Drive link given but gdown is not installed or failed (pip install gdown).');
+        console.log('    🔗 Google Drive link detected');
+        return downloadGoogleDrive(driveId, dir, `${driveId}.zip`);
     }
 
     if (/mega\.nz/i.test(url)) {
@@ -91,299 +119,321 @@ async function resolveDownload(url, dir, cfg) {
 
     let nameHint = null;
     try {
-        nameHint = decodeURIComponent(path.basename(new URL(url).pathname));
+        const u = new URL(url);
+        nameHint = decodeURIComponent(path.basename(u.pathname));
     } catch {
         /* ignore */
     }
-    if (!nameHint || !/\.(zip|rar|7z|tar|tgz|gz|iso)$/i.test(nameHint)) {
-        nameHint = `${sanitizeFilename(cfg.title)}-game-files.bin`;
+    if (!nameHint || !/\.(zip|rar|7z|tar|tgz|gz|bin|iso)$/i.test(nameHint)) {
+        nameHint = nameHintFallback || 'download.bin';
     }
     const target = path.join(dir, sanitizeFilename(nameHint));
     console.log(`    📥 Downloading to ${target}...`);
     return (
         await downloadFast(url, target, {
-            onProgress: (p) => console.log(`    ⏳ ${p.percent}% [${formatBytes(p.downloaded)} / ${formatBytes(p.total)}]`),
+            onProgress: (p) =>
+                console.log(`    ⏳ ${p.percent}% [${formatBytes(p.downloaded)} / ${formatBytes(p.total)}]`),
         })
     ).path;
 }
 
-function summarizeBig(files) {
-    const total = files.reduce((sum, f) => sum + fs.statSync(f).size, 0);
-    return `${files.length} file(s), ${formatBytes(total)}`;
-}
-
-async function ensureStfsExtract(cfg, outDir) {
-    const dir = ensureDir(path.join(outDir, 'tools'));
-    const target = path.join(dir, 'stfs_extract.py');
-    if (fs.existsSync(target) && fs.statSync(target).size > 1000) return target;
-    console.log('    📥 Fetching stfs_extract.py from gtav-nx...');
-    const res = await httpGetText(cfg.stfsExtractUrl, { timeoutMs: 60000 });
-    if (res.status !== 200 || !res.text.includes('Stfs')) {
-        throw new Error(`Could not fetch stfs_extract.py (HTTP ${res.status})`);
+// Read only the first bytes of a file: fs.readFileSync on the whole file fails for files over 2 GiB.
+function readHeadBytes(filePath, length) {
+    const fd = fs.openSync(filePath, 'r');
+    try {
+        const buf = Buffer.alloc(length);
+        const read = fs.readSync(fd, buf, 0, length, 0);
+        return buf.subarray(0, read);
+    } finally {
+        fs.closeSync(fd);
     }
-    fs.writeFileSync(target, res.text);
-    return target;
 }
 
-function pythonCmd() {
-    for (const cmd of ['python3', 'python']) {
-        if (whichSync(cmd)) return cmd;
+function validateDownload(filePath, label) {
+    const stat = fs.statSync(filePath);
+    console.log(`    📦 Got ${path.basename(filePath)} (${formatBytes(stat.size)})`);
+    if (stat.size < 4096) {
+        const head = readHeadBytes(filePath, 300).toString('utf-8');
+        throw new Error(`${label} file is too small (${stat.size} bytes). It starts with: ${head.slice(0, 160)}`);
     }
-    throw new Error('Python 3 is needed to extract the Xbox 360 STFS packages.');
-}
-
-function extractStfs(script, pkg, dest) {
-    fs.rmSync(dest, { recursive: true, force: true });
-    ensureDir(dest);
-    execSync(`"${pythonCmd()}" "${script}" "${pkg}" "${dest}"`, { stdio: 'inherit' });
-}
-
-function locateParts(searchRoot, cfg) {
-    const files = walkFiles(searchRoot);
-    const lower = files.map((f) => ({
-        f,
-        low: path.relative(searchRoot, f).split(path.sep).join('/').toLowerCase(),
-        base: path.basename(f).toLowerCase(),
-    }));
-
-    // Play disc folder: default.xex next to common.rpf and xbox360a.rpf
-    const xex = lower.find((x) => x.base === 'default.xex');
-    let playDir = null;
-    if (xex) {
-        const d = path.dirname(xex.f);
-        const inDir = new Set(fs.readdirSync(d).map((n) => n.toLowerCase()));
-        if (inDir.has('common.rpf') && inDir.has('xbox360a.rpf')) playDir = d;
-    }
-
-    // Install disc packages: 545408A700000000..003
-    const install = {};
-    for (let i = 0; i < 4; i++) {
-        const name = `${cfg.gameTitleIds[0]}0000000${i}`.toLowerCase();
-        const hit = lower.find(
-            (x) => (x.base === name || x.base.startsWith(`${name}.`)) && looksLikeStfs(x.f)
+    const head = readHeadBytes(filePath, 64).toString('utf-8').trimStart().toLowerCase();
+    if (head.startsWith('<!doctype html') || head.startsWith('<html')) {
+        throw new Error(
+            `${label} link returned an HTML page instead of the file (a login/quota page, or the link is not a direct download).`
         );
-        if (hit) install[i] = hit.f;
+    }
+    return stat;
+}
+
+function isArchive(filePath) {
+    return isArchiveName(filePath) || Boolean(archiveKindByContent(filePath));
+}
+
+function isStfs(filePath) {
+    try {
+        if (!fs.statSync(filePath).isFile()) return false;
+        const head = readHeadBytes(filePath, 4);
+        return ['LIVE', 'PIRS', 'CON '].includes(head.toString('latin1'));
+    } catch {
+        return false;
+    }
+}
+
+function listDirs(dir, out = []) {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const full = path.join(dir, entry.name);
+        out.push(full);
+        listDirs(full, out);
+    }
+    return out;
+}
+
+/**
+ * Find the folder gtav-nx's game_folder.py expects as /data:
+ *   - unpacked: holds game/default.xex (+ update/ and user/ next to it), or
+ *   - discs: holds the two .iso disc images and the Title Update 27 package
+ * Returns { dir, layout, isos, update }
+ */
+function findGameFiles(searchRoot) {
+    if (!fs.existsSync(searchRoot)) return null;
+    if (fs.statSync(searchRoot).isFile()) return null;
+
+    // 1. already unpacked: <root>/game/default.xex
+    const dirs = [searchRoot, ...listDirs(searchRoot)];
+    for (const dir of dirs) {
+        const gameDir = path.join(dir, 'game');
+        if (fs.existsSync(path.join(gameDir, 'default.xex'))) {
+            return { dir, layout: 'unpacked' };
+        }
     }
 
-    // Title Update 27 package (tu00000009_00000000); prefer a path that says TU27 / V27
-    const tus = lower.filter((x) => x.base === cfg.updateTitleId.toLowerCase() && looksLikeStfs(x.f));
-    let tu = tus.find((x) => /tu27|tu27|tuv27|v27/.test(x.low)) || (tus.length === 1 ? tus[0] : null);
-    if (!tu && tus.length) tu = tus[0];
+    // 2. disc images (.iso) + Title Update 27 (an STFS package, any name)
+    const files = walkFiles(searchRoot);
+    const isos = files.filter((f) => /\.iso$/i.test(path.basename(f)));
+    if (!isos.length) return null;
+    const byDir = new Map();
+    for (const iso of isos) {
+        const d = path.dirname(iso);
+        byDir.set(d, (byDir.get(d) || 0) + 1);
+    }
+    const isoDir = [...byDir.entries()].sort((a, b) => b[1] - a[1])[0][0];
 
-    // DLC packages: 40 hex digits + 54 (the Content/.../545408A7/00000002 files)
-    const dlc = lower
-        .filter((x) => /^[0-9a-f]{40}54$/.test(x.base) && looksLikeStfs(x.f))
-        .map((x) => x.f);
+    const updatesInDir = fs
+        .readdirSync(isoDir)
+        .map((f) => path.join(isoDir, f))
+        .filter((f) => !/\.iso$/i.test(f) && isStfs(f));
+    let update = updatesInDir[0] || null;
+    if (!update) {
+        const elsewhere = files.find((f) => !/\.iso$/i.test(f) && f !== isoDir && isStfs(f));
+        if (elsewhere) {
+            // game_folder.py looks one level deep in the data folder: copy the update next to the discs
+            const target = path.join(isoDir, path.basename(elsewhere));
+            if (path.resolve(elsewhere) !== path.resolve(target)) {
+                console.log(`    📁 Copying the Title Update (${path.basename(elsewhere)}) next to the disc images...`);
+                fs.copyFileSync(elsewhere, target);
+            }
+            update = target;
+        }
+    }
+    return {
+        dir: isoDir,
+        layout: 'discs',
+        isos: byDir.get(isoDir),
+        update: update ? path.basename(update) : null,
+    };
+}
 
-    return { playDir, install, tu: tu ? tu.f : null, dlc, xexCount: lower.filter((x) => x.base === 'default.xex').length };
+async function prepareDownload({ explicitUrl, localFile, defaultUrls, outSubdir, nameHintFallback, label, skipWhenEmpty }) {
+    const dir = ensureDir(outSubdir);
+
+    if (localFile) {
+        const local = path.resolve(String(localFile));
+        if (!fs.existsSync(local)) throw new Error(`Local file not found: ${local}`);
+        if (fs.statSync(local).isDirectory()) return { downloaded: local, local: true, directory: true, url: null };
+        validateDownload(local, label);
+        return { downloaded: local, local: true, url: null };
+    }
+
+    if (skipWhenEmpty && !explicitUrl) {
+        return { downloaded: null, local: false, url: null };
+    }
+
+    const candidates = explicitUrl ? [explicitUrl] : defaultUrls.filter(Boolean);
+    if (!candidates.length) return { downloaded: null, local: false, url: null };
+
+    let downloaded = null;
+    let lastError = null;
+    for (let i = 0; i < candidates.length && !downloaded; i++) {
+        const candidate = candidates[i];
+        console.log(`    🔗 ${label} source ${i + 1}/${candidates.length}: ${candidate}`);
+        try {
+            const file = await resolveDownload(candidate, dir, nameHintFallback);
+            validateDownload(file, label);
+            downloaded = file;
+        } catch (e) {
+            lastError = e;
+            console.warn(`    ⚠️ Source ${i + 1} failed: ${e.message}`);
+            for (const f of fs.existsSync(dir) ? fs.readdirSync(dir) : []) {
+                const fp = path.join(dir, f);
+                if (fs.statSync(fp).isFile()) {
+                    try {
+                        fs.unlinkSync(fp);
+                    } catch {
+                        /* ignore */
+                    }
+                }
+            }
+        }
+    }
+    if (!downloaded) throw lastError || new Error(`No ${label} download source worked.`);
+    return { downloaded, local: false, url: candidates.find((c) => c) };
+}
+
+async function extractIfArchive(filePath, destDir, { flatten = false, deleteArchive = true } = {}) {
+    if (!filePath || !fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) return filePath;
+    if (!isArchive(filePath)) return filePath;
+    console.log(`    🗜️  Archive detected (${path.extname(filePath) || archiveKindByContent(filePath)})`);
+    fs.rmSync(destDir, { recursive: true, force: true });
+    console.log(`    🗜️  Extracting archive...`);
+    extractArchive(filePath, destDir);
+    if (flatten) stripTopLevel(destDir);
+    if (deleteArchive) {
+        try {
+            fs.unlinkSync(filePath);
+        } catch {
+            /* ignore */
+        }
+    }
+    return destDir;
 }
 
 async function run() {
     const params = parseArgs();
     const portId = params.port || 'gtav';
     const cfg = portConfig(portId);
-    const outDir = path.resolve(params.out || path.join('build', 'inputs', portId));
-    ensureDir(outDir);
+    const outDir = ensureDir(params.out || path.join('build', 'inputs', portId));
     const resultFile = path.join(outDir, 'input.json');
 
-    let url = typeof params.url === 'string' ? params.url : null;
-    if (!url && !params.file && !params.skip) url = cfg.gameArchiveUrl || cfg.downloadUrl || null;
-    if (!url && !params.file) {
-        console.log(`⏭️  No download link given for ${cfg.title}, skipping.`);
+    // Game link: --url "" (cleared workflow input) or --skip leaves the game out.
+    // No --url at all -> the default link of ports.json (empty: the user's own discs).
+    const urlArgProvided = Object.prototype.hasOwnProperty.call(params, 'url');
+    let gameUrl = typeof params.url === 'string' ? params.url.trim() : urlArgProvided ? '' : null;
+    if (!urlArgProvided && !params.file && !params.skip) gameUrl = cfg.downloadUrl || null;
+    const skip = !gameUrl && !params.file;
+
+    if (skip) {
+        console.log(`⏭️  No GTA V game files link given for ${cfg.title}, skipping.`);
         writeResult(resultFile, { port: portId, title: cfg.title, skip: true });
         return;
     }
 
-    console.log(`\n🎮 ${cfg.title}: preparing your game files`);
+    console.log(`\n🎮 ${cfg.title}: preparing gtav-nx ${cfg.releaseTag} and your Xbox 360 game files`);
 
-    // Keep a previously assembled data folder when the raw download/extract is still there
-    // (the archive is 16+ GB and the build can be run again without downloading it a second time).
-    const dataDir = path.join(outDir, 'data');
-    const alreadyOk = fs.existsSync(path.join(dataDir, 'game', 'default.xex')) &&
-        fs.existsSync(path.join(dataDir, 'update', 'update.rpf')) &&
-        fs.existsSync(path.join(dataDir, 'user')) && !params.file && !params.url;
-    if (alreadyOk) {
-        console.log('    ♻️  data/ is already assembled from a previous run, keeping it.');
-        const dlcDirRel = fs.existsSync(path.join(outDir, 'dlc')) ? 'dlc' : null;
-        writeResult(resultFile, {
-            port: portId,
-            title: cfg.title,
-            skip: false,
-            dataDir: 'data',
-            dlcDir: dlcDirRel,
-            reused: true,
+    // ---------------------------------------------------------------- 1. gtav-nx source
+    let portUrl = typeof params['port-url'] === 'string' ? params['port-url'].trim() : null;
+    if (!portUrl && !params['port-file']) portUrl = cfg.portUrl || null;
+
+    const portPrepared = await prepareDownload({
+        explicitUrl: portUrl,
+        localFile: params['port-file'],
+        defaultUrls: [cfg.portUrl].filter(Boolean),
+        outSubdir: path.join(outDir, 'port-download'),
+        nameHintFallback: `gtav-nx-${cfg.releaseTag}.tar.gz`,
+        label: 'gtav-nx source',
+        skipWhenEmpty: false,
+    });
+    if (!portPrepared.downloaded) throw new Error('The gtav-nx source link is empty and no local --port-file was given.');
+
+    let portDir = portPrepared.downloaded;
+    if (fs.statSync(portDir).isFile()) {
+        portDir = await extractIfArchive(portDir, path.join(outDir, 'port'), { flatten: true });
+    } else if (portPrepared.directory) {
+        // a local folder: use it in place
+    }
+    if (!fs.existsSync(path.join(portDir, 'build.sh')) || !fs.existsSync(path.join(portDir, 'tools', 'docker', 'Dockerfile'))) {
+        throw new Error('The gtav-nx source is missing build.sh or tools/docker/Dockerfile (is it the LoLrD/gtav-nx tag?).');
+    }
+    console.log(`    ✅ gtav-nx source ready: ${path.relative(outDir, portDir)}`);
+
+    // ---------------------------------------------------------------- 2. game files (Xbox 360 discs + TU27)
+    const gamePrepared = await prepareDownload({
+        explicitUrl: gameUrl && params.url !== undefined ? gameUrl : null,
+        localFile: params.file,
+        defaultUrls: cfg.downloadUrls || [cfg.downloadUrl].filter(Boolean),
+        outSubdir: path.join(outDir, 'game-download'),
+        nameHintFallback: 'gtav-xbox360-dump.zip',
+        label: 'Game files',
+        skipWhenEmpty: false,
+    });
+    if (!gamePrepared.downloaded) throw new Error('No game files link was given (set game_url or pass --url / --file).');
+
+    let gameSearchRoot = gamePrepared.downloaded;
+    let extracted = false;
+    if (fs.statSync(gamePrepared.downloaded).isFile() && isArchive(gamePrepared.downloaded)) {
+        gameSearchRoot = await extractIfArchive(gamePrepared.downloaded, path.join(outDir, 'game'), {
+            flatten: false,
+            deleteArchive: !gamePrepared.local,
         });
-        return;
+        extracted = true;
     }
 
-    let downloaded = null;
-    if (params.file) {
-        downloaded = path.resolve(String(params.file));
-        if (!fs.existsSync(downloaded)) throw new Error(`Local file not found: ${downloaded}`);
-    } else {
-        const candidates = [];
-        if (typeof params.url === 'string' && params.url) candidates.push(params.url);
-        else candidates.push(...(cfg.downloadUrls || [cfg.downloadUrl]).filter(Boolean));
-        let lastError = null;
-        for (let i = 0; i < candidates.length && !downloaded; i++) {
-            console.log(`    🔗 Source ${i + 1}/${candidates.length}: ${candidates[i]}`);
-            try {
-                downloaded = await resolveDownload(candidates[i], outDir, cfg);
-            } catch (e) {
-                lastError = e;
-                console.warn(`    ⚠️ Source ${i + 1} failed: ${e.message}`);
-                for (const f of fs.existsSync(outDir) ? fs.readdirSync(outDir) : []) {
-                    const fp = path.join(outDir, f);
-                    if (fs.statSync(fp).isFile()) {
-                        try {
-                            fs.unlinkSync(fp);
-                        } catch {
-                            /* ignore */
-                        }
-                    }
-                }
-            }
-        }
-        if (!downloaded) throw lastError || new Error('No download source worked.');
+    let found = findGameFiles(gameSearchRoot);
+    if (!found && extracted && fs.existsSync(gameSearchRoot) && fs.statSync(gameSearchRoot).isDirectory()) {
+        // the archive may hold inner archives (e.g. a .rar with a .zip)
+        extractNested(gameSearchRoot);
+        found = findGameFiles(gameSearchRoot);
     }
-
-    // ---------------------------------------------------------------- extract the download
-    let searchRoot = downloaded;
-    if (fs.statSync(downloaded).isFile()) {
-        const size = fs.statSync(downloaded).size;
-        const head = fs.readFileSync(downloaded).toString('utf-8', 0, 64).trimStart().toLowerCase();
-        if (head.startsWith('<!doctype html') || head.startsWith('<html')) {
-            throw new Error('The link returned an HTML page instead of the file (login/quota page or not a direct link).');
-        }
-        const kind = isArchiveName(downloaded) ? 'name' : archiveKindByContent(downloaded);
-        if (kind) {
-            console.log(`    📦 Got ${path.basename(downloaded)} (${formatBytes(size)}), extracting...`);
-            const extractDir = path.join(outDir, 'extracted');
-            fs.rmSync(extractDir, { recursive: true, force: true });
-            extractArchive(downloaded, extractDir);
-            stripTopLevel(extractDir);
-            extractNested(extractDir);
-            try {
-                fs.unlinkSync(downloaded);
-            } catch {
-                /* ignore */
-            }
-            searchRoot = extractDir;
-        } else if (size > 20 * SB) {
-            throw new Error(`The download is ${formatBytes(size)} but has no archive extension. Pass the archive as .zip/.rar/.7z/.tar.`);
-        }
-    }
-
-    // ---------------------------------------------------------------- locate the GTA V pieces
-    console.log('    🔎 Looking for the Play disc files, Install disc packages, Title Update 27 and DLCs...');
-    const parts = locateParts(searchRoot, cfg);
-    const missing = [];
-    if (!parts.playDir) missing.push('Play disc files (default.xex next to common.rpf and xbox360a.rpf)');
-    for (let i = 0; i < 4; i++) if (!parts.install[i]) missing.push(`${cfg.gameTitleIds[0]}0000000${i} (Install disc part ${i})`);
-    if (!parts.tu) missing.push(`${cfg.updateTitleId} (Title Update 27)`);
-    if (missing.length) {
+    if (!found) {
         throw new Error(
-            'The download does not hold the files gtav-nx needs:\n  ' + missing.join('\n  ') +
-                '\nUse the archive.org copy of GTA V Xbox 360 + TU27 (https://archive.org/details/gtav-x360) or the two disc ISOs + Title Update 27.'
+            `No GTA V Xbox 360 game files were found in ${path.basename(gamePrepared.downloaded)}: put the two .iso disc images ` +
+                'and the Title Update 27 package in one folder, or the unpacked folders game, update and user.'
         );
     }
-    console.log(`    ✅ Play disc: ${path.relative(searchRoot, parts.playDir) || '.'}`);
-    for (let i = 0; i < 4; i++) console.log(`    ✅ Install part ${i}: ${path.relative(searchRoot, parts.install[i])}`);
-    console.log(`    ✅ Title Update 27: ${path.relative(searchRoot, parts.tu)}`);
-    if (parts.dlc.length) console.log(`    ✅ DLC packages: ${parts.dlc.length}`);
 
-    // ---------------------------------------------------------------- assemble gtav-data
-    fs.rmSync(dataDir, { recursive: true, force: true });
-    ensureDir(dataDir);
-
-    console.log('    📁 Placing the Play disc files in data/game/...');
-    moveDir(parts.playDir, path.join(dataDir, 'game'));
-
-    const stfs = await ensureStfsExtract(cfg, outDir);
-    const workTu = path.join(outDir, '.tu-work');
-    console.log('    📁 Extracting Title Update 27 (default.xexp + update.rpf)...');
-    extractStfs(stfs, parts.tu, workTu);
-    const tuFiles = walkFiles(workTu);
-    const xexpHit =
-        tuFiles.find((f) => path.basename(f).toLowerCase() === 'default.xexp' && /disc002/i.test(f)) ||
-        tuFiles.find((f) => path.basename(f).toLowerCase() === 'default.xexp');
-    const rpfHit =
-        tuFiles.find((f) => path.basename(f).toLowerCase() === 'update.rpf' && /disc002/i.test(f)) ||
-        tuFiles.find((f) => path.basename(f).toLowerCase() === 'update.rpf');
-    if (!xexpHit || !rpfHit) {
-        throw new Error('Title Update 27 has no default.xexp / update.rpf (is the download the Play disc update?)');
-    }
-    fs.copyFileSync(xexpHit, path.join(dataDir, 'game', 'default.xexp'));
-    ensureDir(path.join(dataDir, 'update'));
-    fs.copyFileSync(rpfHit, path.join(dataDir, 'update', 'update.rpf'));
-    const rpfSize = fs.statSync(path.join(dataDir, 'update', 'update.rpf')).size;
-    if (cfg.updateRpfSize && rpfSize !== cfg.updateRpfSize) {
-        throw new Error(`update/update.rpf is ${rpfSize} bytes, Title Update 27's is ${cfg.updateRpfSize}.`);
-    }
-    fs.rmSync(workTu, { recursive: true, force: true });
-
-    const installed = path.join(dataDir, 'user', '0000000000000000', cfg.gameTitleIds[0], '00000002');
-    for (let i = 0; i < 4; i++) {
-        const number = `${cfg.gameTitleIds[0]}0000000${i}`;
-        console.log(`    📁 Extracting Install part ${i} (${number}/part${i}.rpf)...`);
-        const tmp = path.join(outDir, `.part${i}-work`);
-        extractStfs(stfs, parts.install[i], tmp);
-        const rpf = walkFiles(tmp).find((f) => path.basename(f).toLowerCase() === `part${i}.rpf`);
-        if (!rpf) throw new Error(`${number} has no part${i}.rpf inside.`);
-        const destDir = ensureDir(path.join(installed, number));
-        moveDir(rpf, path.join(destDir, `part${i}.rpf`));
-        fs.rmSync(tmp, { recursive: true, force: true });
+    // The disc image alone has no Title Update 27: fetch it from the archive.org item in ports.json.
+    if (found.layout === 'discs' && !found.update && cfg.titleUpdateUrl) {
+        const tuName = cfg.titleUpdateName || 'tu00000009_00000000';
+        const tuTarget = path.join(found.dir, tuName);
+        console.log(`    📥 Downloading Title Update 27 (${tuName}) from archive.org...`);
+        await downloadFast(cfg.titleUpdateUrl, tuTarget, {
+            onProgress: (p) => console.log(`    ⏳ TU27: ${p.percent}% (${formatBytes(p.downloaded)})`),
+        });
+        validateDownload(tuTarget, 'Title Update 27');
+        if (!isStfs(tuTarget)) throw new Error(`Title Update 27 (${tuName}) does not look like an Xbox 360 package.`);
+        found = findGameFiles(gameSearchRoot) || found;
     }
 
-    // ---------------------------------------------------------------- DLC (optional, raw packages)
-    const dlcOut = path.join(outDir, 'dlc');
-    fs.rmSync(dlcOut, { recursive: true, force: true });
-    let dlcCount = 0;
-    if (parts.dlc.length) {
-        ensureDir(dlcOut);
-        for (const f of parts.dlc) {
-            fs.copyFileSync(f, path.join(dlcOut, path.basename(f)));
-            dlcCount++;
-        }
-        console.log(`    📁 Copied ${dlcCount} DLC package(s) to dlc/ (goes to switch/gtav-nx/dlc/).`);
+    if (found.layout === 'discs' && (!found.isos || found.isos < 2 || !found.update)) {
+        console.warn(
+            `    ⚠️ Expected 2 disc .iso images and the Title Update 27 package: found ${found.isos || 0} disc image(s)` +
+                `${found.update ? ' and the Title Update' : ' and NO Title Update'}. The build check will stop if they are missing.`
+        );
     }
+    console.log(
+        `    ✅ Game files ready (${found.layout}${found.layout === 'discs' ? `, ${found.isos} disc image(s)` : ''}): ` +
+            path.relative(outDir, found.dir)
+    );
 
-    // ---------------------------------------------------------------- verify
-    const required = [
-        'game/default.xex',
-        'game/default.xexp',
-        'game/common.rpf',
-        'game/xbox360a.rpf',
-        'game/xbox360b.rpf',
-        'game/audio_rel.rpf',
-        'game/sfx/audio_cs.rpf',
-        'game/sfx/audio_misc.rpf',
-        'game/sfx/audio_music.rpf',
-        'game/sfx/audio_radio.rpf',
-        'update/update.rpf',
-        ...Array.from({ length: 4 }, (_, i) => `user/0000000000000000/${cfg.gameTitleIds[0]}/00000002/${cfg.gameTitleIds[0]}0000000${i}/part${i}.rpf`),
-    ];
-    const absent = required.filter((rel) => !fs.existsSync(path.join(dataDir, rel)));
-    if (absent.length) throw new Error(`The assembled data folder is incomplete:\n  ${absent.join('\n  ')}`);
-
-    // remove the raw extracted tree to free disk (the assembled data/ is what the build needs)
-    if (searchRoot !== downloaded && fs.existsSync(searchRoot)) {
+    // Clean up leftover download folders so the artifact only has the extracted content.
+    for (const d of ['port-download', 'game-download']) {
+        const p = path.join(outDir, d);
         try {
-            fs.rmSync(searchRoot, { recursive: true, force: true });
+            if (fs.existsSync(p) && fs.readdirSync(p).length === 0) fs.rmdirSync(p);
         } catch {
             /* ignore */
         }
     }
 
-    console.log(`    ✅ Game files ready in data/ (${summarizeBig(walkFiles(dataDir))})`);
     writeResult(resultFile, {
         port: portId,
         title: cfg.title,
         skip: false,
-        dataDir: 'data',
-        dlcDir: dlcCount ? 'dlc' : null,
-        dlcCount,
-        url: url || null,
+        portDir: path.relative(outDir, portDir).split(path.sep).join('/') || '.',
+        gameDir: path.relative(outDir, found.dir).split(path.sep).join('/') || '.',
+        gameLayout: found.layout,
+        url: gameUrl || null,
+        portUrl: portUrl || cfg.portUrl,
     });
 }
 
