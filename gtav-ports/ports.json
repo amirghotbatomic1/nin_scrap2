@@ -1,0 +1,48 @@
+{
+  "gtav": {
+    "title": "Grand Theft Auto V",
+    "folder": "gtav-nx",
+    "version": "0.2.0",
+    "titleId": "0100475441560000",
+    "portRepo": "LoLrD/gtav-nx",
+    "portUrl": "https://github.com/LoLrD/gtav-nx.git",
+    "portSource": "https://github.com/LoLrD/gtav-nx",
+    "buildImage": "gtav-nx-build",
+    "stfsExtractUrl": "https://raw.githubusercontent.com/LoLrD/gtav-nx/main/tools/stfs_extract.py",
+    "keysUrl": "https://ninten2.ir/emulators/switch-firmware-keys/download/22",
+    "gameTitleIds": [
+      "545408A7"
+    ],
+    "updateTitleId": "tu00000009_00000000",
+    "updateRpfSize": 56389632,
+    "gameArchiveUrl": "https://archive.org/download/gtav-x360/GTA%20V%20%2B%20DLCs.zip",
+    "downloadUrl": "https://archive.org/download/gtav-x360/GTA%20V%20%2B%20DLCs.zip",
+    "downloadUrls": [
+      "https://archive.org/download/gtav-x360/GTA%20V%20%2B%20DLCs.zip"
+    ],
+    "downloadSource": "https://archive.org/details/gtav-x360",
+    "downloadMirror": "https://archive.org/download/gtav-update-dlc.-7z/GTAV%2B%20Update%20%2B%20DLC.7z",
+    "tuDownloads": [
+      {
+        "label": "Title Update 27 (whole TU collection)",
+        "url": "https://archive.org/download/XBOX360_GTAV_TU/GTA%20V%20TUs/TU27/tu00000009_00000000"
+      }
+    ],
+    "platformDefault": "Nintendo Switch",
+    "format": "ZIP",
+    "requiredFirmware": "Atmosphère + Homebrew Menu (برای آیکون Home Menu: Atmosphère با sigpatches)",
+    "ignSlug": "grand-theft-auto-v",
+    "steamQuery": "",
+    "developer": "Rockstar North",
+    "publisherDefault": "Rockstar Games",
+    "releaseDate": "2013-09-17",
+    "genres": [
+      "Action",
+      "Adventure",
+      "Open World"
+    ],
+    "coverImage": "https://upload.wikimedia.org/wikipedia/en/a/a5/Grand_Theft_Auto_V.png",
+    "description": "Grand Theft Auto V (Xbox 360, Title Update 27) بازکامپایل‌شده به ARM64 برای نینتندو سوییچ با ReXGlue و رندر Renut روی deko3d. این بستهٔ SD کارت (پورت هوم‌برو) شامل برنامهٔ gtav-nx.nro، کش شیدر deko3d_shaders.bin، دادهٔ بازی (game/update/user) و DLC است و یک فورواردر NSP هم دارد که آیکون اختصاصی Home Menu می‌سازد (با sigpatches نصب می‌شود). محتویات switch/ را در ریشهٔ SD کارت کپی کنید و بازی را از Homebrew Menu (با نگه‌داشتن R هنگام بوت یک بازی) اجرا کنید. دادهٔ بازی از دیسک‌های Xbox 360 خودتان ساخته می‌شود و در این بسته نیست؛ این بسته فقط اسکریپت‌های ساخت را دارد.",
+    "brand": "ninten2.ir"
+  }
+}

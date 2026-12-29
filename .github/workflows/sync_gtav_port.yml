@@ -1,0 +1,275 @@
+name: 🎮 Grand Theft Auto V Switch Port (gtav-nx, SD package + forwarder NSP + direct host + site)
+
+# Builds the native Switch port of Grand Theft Auto V (Xbox 360, TU27; LoLrD/gtav-nx) as an SD-card
+# package ZIP from the user's own game files, like the Shank/GOW pipelines, and publishes it the
+# same way sync_games does:
+#   1. prepare (ubuntu): frees the runner disk (~70 GB), downloads the prefilled archive.org copy of
+#      GTA V Xbox 360 + TU27 + DLCs (gtav-x360), assembles game/, update/, user/ and dlc/
+#   2. build (ubuntu): runs the upstream one-command build (Docker image, codegen, shaders, NRO,
+#      shader cache, zstd archive pack), builds the HOME menu forwarder NSP, zips the SD package
+#   3. publish (ubuntu): IGN metadata, password-protected 2 GB archive parts on the direct host
+#      (Nintendo_Switch/Grand_Theft_Auto_V/Base_Game/), and the game page
+#
+# Not a full game-data NSP: see gtav-ports/README.md ("Not a full NSP").
+#
+# Secrets: SITE_URL, SYNC_API_TOKEN, HOST_UPLOAD_URL, HOST_UPLOAD_TOKEN, ZIP_PASSWORD
+# Optional secret: PROD_KEYS / PROD_KEYS_B64 (prod.keys for the forwarder NSP; otherwise keys_url)
+
+on:
+  workflow_dispatch:
+    inputs:
+      game_url:
+        description: 'GTA V game files link (prefilled with archive.org gtav-x360; clear it to skip)'
+        required: false
+        default: 'https://archive.org/download/gtav-x360/GTA%20V%20%2B%20DLCs.zip'
+        type: string
+      keys_url:
+        description: 'prod.keys link for the forwarder NSP (only used when PROD_KEYS/PROD_KEYS_B64 are empty)'
+        required: false
+        default: 'https://ninten2.ir/emulators/switch-firmware-keys/download/22'
+        type: string
+      site_url:
+        description: 'Existing page on the site to replace its download links (optional, e.g. https://ninten2.ir/downloads/grand-theft-auto-v)'
+        required: false
+        type: string
+      platform:
+        description: '🎮 پلتفرم عنوان'
+        required: false
+        default: 'Nintendo Switch'
+        type: choice
+        options:
+          - 'Nintendo Switch'
+          - 'Homebrew'
+          - 'Nintendo Switch 2'
+      force_reupload:
+        description: 'Force uploading the archive parts again (skip reusing files already on the cloud)'
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  # ---------------------------------------------------------------- 1. download + assemble game files
+  prepare:
+    name: 📥 Download + assemble game files
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: 🧹 Free Disk Space (Maximize Runner Space ~70GB+)
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - uses: actions/checkout@v4
+
+      - name: 🔎 Locate the GTA V port scripts
+        shell: bash
+        run: |
+          DIR=""
+          for d in scripts/youtube-downloader/gtav-ports gtav-ports . scripts; do
+            if [ -f "$d/download_game.cjs" ] && [ -f "$d/build_package.cjs" ]; then DIR="$d"; break; fi
+          done
+          if [ -z "$DIR" ]; then
+            echo "❌ The gtav-ports folder was not found in this repository."
+            echo "   Copy gtav-ports (and shank-ports) next to this repo's sync_games.cjs."
+            exit 1
+          fi
+          echo "GTAV_DIR=$DIR" >> "$GITHUB_ENV"
+          echo "📁 Using the GTA V port scripts from: $DIR"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install download tools (aria2, 7z, zip, unzip, python3)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y aria2 p7zip-full zip unzip unrar-free python3
+          pip install gdown || pip3 install gdown || true
+
+      - name: Show free disk space before the download
+        run: df -h /
+
+      - name: Download GTA V + TU27 + DLCs and assemble data/
+        env:
+          URL: ${{ github.event.inputs.game_url }}
+        run: |
+          node "$GTAV_DIR/download_game.cjs" --port gtav --url "$URL" --out build/inputs/gtav
+          du -sh build/inputs/gtav/* || true
+          df -h /
+
+      - name: 📦 Upload prepared inputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gtav-input
+          path: build/inputs/gtav
+          compression-level: 0
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------- 2. build the port + SD package
+  build:
+    name: 🔧 Build port + forwarder NSP + SD package (zip)
+    needs: [prepare]
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: 🧹 Free Disk Space (Maximize Runner Space ~70GB+)
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - uses: actions/checkout@v4
+
+      - name: 🔎 Locate the GTA V port scripts
+        shell: bash
+        run: |
+          DIR=""
+          for d in scripts/youtube-downloader/gtav-ports gtav-ports . scripts; do
+            if [ -f "$d/build_package.cjs" ] && [ -f "$d/download_game.cjs" ]; then DIR="$d"; break; fi
+          done
+          if [ -z "$DIR" ]; then
+            echo "❌ The gtav-ports folder was not found in this repository."
+            exit 1
+          fi
+          echo "GTAV_DIR=$DIR" >> "$GITHUB_ENV"
+          echo "📁 Using the GTA V port scripts from: $DIR"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install archive tools (zip, 7z, git, curl, python3)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y p7zip-full zip unzip git curl python3
+
+      - name: Download prepared inputs
+        uses: actions/download-artifact@v4
+        with:
+          name: gtav-input
+          path: inputs/gtav
+
+      - name: Show free disk space before the build
+        run: |
+          df -h /
+          free -h
+          docker version --format '{{.Server.Version}}' || true
+
+      - name: Build Grand Theft Auto V port + forwarder NSP + SD package
+        env:
+          KEYS_URL: ${{ github.event.inputs.keys_url }}
+          PROD_KEYS: ${{ secrets.PROD_KEYS }}
+          PROD_KEYS_B64: ${{ secrets.PROD_KEYS_B64 }}
+          JOBS: '4'
+        run: |
+          if [ ! -f inputs/gtav/input.json ]; then echo "::error::inputs/gtav/input.json missing"; exit 1; fi
+          node "$GTAV_DIR/build_package.cjs" --port gtav --input inputs/gtav --work work/gtav --out out/gtav \
+            --keys-url "${KEYS_URL:-https://ninten2.ir/emulators/switch-firmware-keys/download/22}" --jobs "${JOBS}"
+          df -h /
+
+      - name: Free the work folders before the upload
+        if: always()
+        run: |
+          docker volume rm gtav-nx-work || true
+          docker image rm gtav-nx-build || true
+          rm -rf work inputs || true
+          df -h /
+
+      - name: 📦 Upload Grand Theft Auto V SD package
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gtav-package
+          path: out/gtav
+          compression-level: 0
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------- 3. publish like sync_games
+  publish:
+    name: ☁️ Direct host + site (IGN data)
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      SITE_URL: ${{ vars.SITE_URL || secrets.SITE_URL }}
+      SYNC_API_TOKEN: ${{ secrets.SYNC_API_TOKEN || vars.SYNC_API_TOKEN }}
+      HOST_UPLOAD_URL: ${{ secrets.HOST_UPLOAD_URL }}
+      HOST_UPLOAD_TOKEN: ${{ secrets.HOST_UPLOAD_TOKEN }}
+      HOST_UPLOAD_CONCURRENCY: ${{ vars.HOST_UPLOAD_CONCURRENCY || '8' }}
+      HOST_UPLOAD_PRIMARY: ${{ vars.HOST_UPLOAD_PRIMARY || 'true' }}
+      ZIP_PASSWORD: ${{ vars.ZIP_PASSWORD || secrets.ZIP_PASSWORD }}
+      FORCE_REUPLOAD: ${{ github.event.inputs.force_reupload }}
+    steps:
+      - name: 🧹 Free Disk Space (Maximize Runner Space ~70GB+)
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - uses: actions/checkout@v4
+
+      - name: 🔎 Locate the GTA V port scripts
+        shell: bash
+        run: |
+          DIR=""
+          for d in scripts/youtube-downloader/gtav-ports gtav-ports . scripts; do
+            if [ -f "$d/publish_port.cjs" ] && [ -f "$d/download_game.cjs" ]; then DIR="$d"; break; fi
+          done
+          if [ -z "$DIR" ]; then
+            echo "❌ The gtav-ports folder was not found in this repository."
+            exit 1
+          fi
+          echo "GTAV_DIR=$DIR" >> "$GITHUB_ENV"
+          echo "📁 Using the GTA V port scripts from: $DIR"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install archive tools (rar, 7z, zip)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rar p7zip-full zip unzip
+
+      - name: Download built SD package
+        uses: actions/download-artifact@v4
+        with:
+          name: gtav-package
+          path: downloaded/gtav
+
+      - name: Publish Grand Theft Auto V (metadata + cloud + site page)
+        env:
+          TARGET_SITE_URL: ${{ github.event.inputs.site_url }}
+          PLATFORM: ${{ github.event.inputs.platform }}
+        run: |
+          if [ ! -f downloaded/gtav/built.json ]; then echo "The SD package was not built, skipping"; exit 0; fi
+          PKG=$(node -p "require('./downloaded/gtav/built.json').package")
+          node "$GTAV_DIR/publish_port.cjs" \
+            --port gtav --package "downloaded/gtav/$PKG" --out publish/gtav \
+            --part-size-mb 2048 \
+            --platform "${PLATFORM:-Nintendo Switch}" ${TARGET_SITE_URL:+--target-site-url "$TARGET_SITE_URL"}
+
+      - name: 📋 Summary
+        if: always()
+        run: |
+          echo "### 🎮 Grand Theft Auto V Switch Port (SD package + forwarder NSP)" >> $GITHUB_STEP_SUMMARY
+          echo "- **زمان اجرا:** $(date -u)" >> $GITHUB_STEP_SUMMARY
+          echo "- **پلتفرم:** ${{ github.event.inputs.platform }}" >> $GITHUB_STEP_SUMMARY
+          ls -la publish/* 2>/dev/null >> $GITHUB_STEP_SUMMARY || true
