@@ -1,0 +1,229 @@
+name: 🎮 Driver: San Francisco Switch Port (DRVSF-NX, SD package + direct host + site)
+
+# Builds the native Switch port of Driver: San Francisco (Xbox 360, YottaImoto/DRVSF-NX) from the
+# user's own game files, like the Shank / God of War Collection / GTA V pipelines, and publishes it
+# the same way sync_games does:
+#   1. prepare (ubuntu): downloads the DRVSF-NX release (DRVSF-NX-1.0.0.zip: NRO, toml, shader
+#      caches) and the user's own Xbox 360 Driver: San Francisco files (Default.xex, Install/,
+#      Locale/, media/), extracts everything
+#   2. build (ubuntu): assembles the SD tree (switch/drvsf-nx/... + game_root/) and zips it
+#   3. publish (ubuntu): IGN/Steam metadata + screenshots + trailer, password-protected archive
+#      parts (2 GB each) on the direct host (Homebrew/Driver_San_Francisco/Base_Game/), and the game page
+#
+# Secrets: SITE_URL, SYNC_API_TOKEN, HOST_UPLOAD_URL, HOST_UPLOAD_TOKEN, ZIP_PASSWORD
+
+on:
+  workflow_dispatch:
+    inputs:
+      game_url:
+        description: 'Driver: San Francisco — your own Xbox 360 files link (zip/rar/7z/tar with Default.xex + Install/ + Locale/ + media/; clear it to skip)'
+        required: false
+        default: ''
+        type: string
+      port_url:
+        description: 'Port package link (prefilled with YottaImoto/DRVSF-NX v1.0.0 release DRVSF-NX-1.0.0.zip)'
+        required: false
+        default: 'https://github.com/YottaImoto/DRVSF-NX/releases/download/v1.0.0/DRVSF-NX-1.0.0.zip'
+        type: string
+      site_url:
+        description: 'Existing page on the site to replace its download links (optional, e.g. https://ninten2.ir/downloads/driver-san-francisco)'
+        required: false
+        type: string
+      platform:
+        description: '🎮 پلتفرم عنوان'
+        required: false
+        default: 'Homebrew'
+        type: choice
+        options:
+          - 'Homebrew'
+          - 'Nintendo Switch'
+          - 'Nintendo Switch 2'
+      force_reupload:
+        description: 'Force uploading the archive parts again (skip reusing files already on the cloud)'
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  # ---------------------------------------------------------------- 1. download port + game files
+  prepare:
+    name: 📥 Download DRVSF-NX port package + game files
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 🔎 Locate the Driver: San Francisco port scripts
+        shell: bash
+        run: |
+          DIR=""
+          for d in scripts/youtube-downloader/drvsf-ports drvsf-ports . scripts; do
+            if [ -f "$d/download_game.cjs" ] && [ -f "$d/build_package.cjs" ]; then DIR="$d"; break; fi
+          done
+          if [ -z "$DIR" ]; then
+            echo "❌ The drvsf-ports folder was not found in this repository."
+            echo "   Copy scripts/youtube-downloader/drvsf-ports (and shank-ports) next to this repo's sync_games.cjs."
+            exit 1
+          fi
+          echo "DRVSF_DIR=$DIR" >> "$GITHUB_ENV"
+          echo "📁 Using the Driver: San Francisco port scripts from: $DIR"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install download tools (aria2, 7z, unrar, zip, unzip)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y aria2 p7zip-full unrar zip unzip || sudo apt-get install -y aria2 p7zip-full unrar-free zip unzip
+          pip install gdown || pip3 install gdown || true
+
+      - name: Download port package + game files
+        env:
+          URL: ${{ github.event.inputs.game_url }}
+          PORT_URL: ${{ github.event.inputs.port_url }}
+        run: |
+          node "$DRVSF_DIR/download_game.cjs" --port drvsf --url "$URL" --port-url "$PORT_URL" --out build/inputs/drvsf
+
+      - name: 📦 Upload prepared inputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: drvsf-input
+          path: build/inputs/drvsf
+          compression-level: 0
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------- 2. build the SD package (ZIP)
+  build:
+    name: 🔧 Build SD package (zip)
+    needs: [prepare]
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 🔎 Locate the Driver: San Francisco port scripts
+        shell: bash
+        run: |
+          DIR=""
+          for d in scripts/youtube-downloader/drvsf-ports drvsf-ports . scripts; do
+            if [ -f "$d/build_package.cjs" ] && [ -f "$d/download_game.cjs" ]; then DIR="$d"; break; fi
+          done
+          if [ -z "$DIR" ]; then
+            echo "❌ The drvsf-ports folder was not found in this repository."
+            exit 1
+          fi
+          echo "DRVSF_DIR=$DIR" >> "$GITHUB_ENV"
+          echo "📁 Using the Driver: San Francisco port scripts from: $DIR"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install archive tools (zip, 7z)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y p7zip-full zip unzip
+
+      - name: Download prepared inputs
+        uses: actions/download-artifact@v4
+        with:
+          name: drvsf-input
+          path: inputs/drvsf
+
+      - name: Check the game files link was given
+        shell: bash
+        run: |
+          if [ ! -f inputs/drvsf/input.json ]; then
+            echo "::error::inputs/drvsf/input.json is missing (the prepare job failed)"
+            exit 1
+          fi
+          if node -e "process.exit(require('./inputs/drvsf/input.json').skip ? 0 : 1)"; then
+            echo "⏭️  No game files link given, skipping the build."
+            echo "SKIP_BUILD=1" >> "$GITHUB_ENV"
+          fi
+          cat inputs/drvsf/input.json
+
+      - name: Build Driver: San Francisco SD package
+        if: env.SKIP_BUILD != '1'
+        shell: bash
+        run: |
+          set -o pipefail
+          node "$DRVSF_DIR/build_package.cjs" --port drvsf --input inputs/drvsf --work work/drvsf --out out/drvsf 2>&1 | tee build-drvsf.log
+
+      - name: 📦 Upload Driver: San Francisco SD package
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: drvsf-package
+          path: out/drvsf
+          compression-level: 0
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------- 3. publish like sync_games
+  publish:
+    name: ☁️ Direct host + site (IGN data)
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      SITE_URL: ${{ vars.SITE_URL || secrets.SITE_URL }}
+      SYNC_API_TOKEN: ${{ secrets.SYNC_API_TOKEN || vars.SYNC_API_TOKEN }}
+      HOST_UPLOAD_URL: ${{ secrets.HOST_UPLOAD_URL }}
+      HOST_UPLOAD_TOKEN: ${{ secrets.HOST_UPLOAD_TOKEN }}
+      HOST_UPLOAD_CONCURRENCY: ${{ vars.HOST_UPLOAD_CONCURRENCY || '8' }}
+      HOST_UPLOAD_PRIMARY: ${{ vars.HOST_UPLOAD_PRIMARY || 'true' }}
+      ZIP_PASSWORD: ${{ vars.ZIP_PASSWORD || secrets.ZIP_PASSWORD }}
+      FORCE_REUPLOAD: ${{ github.event.inputs.force_reupload }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 🔎 Locate the Driver: San Francisco port scripts
+        shell: bash
+        run: |
+          DIR=""
+          for d in scripts/youtube-downloader/drvsf-ports drvsf-ports . scripts; do
+            if [ -f "$d/publish_port.cjs" ] && [ -f "$d/download_game.cjs" ]; then DIR="$d"; break; fi
+          done
+          if [ -z "$DIR" ]; then
+            echo "❌ The drvsf-ports folder was not found in this repository."
+            exit 1
+          fi
+          echo "DRVSF_DIR=$DIR" >> "$GITHUB_ENV"
+          echo "📁 Using the Driver: San Francisco port scripts from: $DIR"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install archive tools (rar, 7z, zip)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rar unrar p7zip-full zip unzip
+
+      - name: Download built SD package
+        uses: actions/download-artifact@v4
+        with:
+          name: drvsf-package
+          path: downloaded/drvsf
+
+      - name: Publish Driver: San Francisco (metadata + cloud + site page)
+        env:
+          TARGET_SITE_URL: ${{ github.event.inputs.site_url }}
+          PLATFORM: ${{ github.event.inputs.platform }}
+        run: |
+          if [ ! -f downloaded/drvsf/built.json ]; then echo "The SD package was not built, skipping"; exit 0; fi
+          PKG=$(node -p "require('./downloaded/drvsf/built.json').package")
+          node "$DRVSF_DIR/publish_port.cjs" \
+            --port drvsf --package "downloaded/drvsf/$PKG" --out publish/drvsf \
+            --part-size-mb 2048 \
+            --platform "${PLATFORM:-Homebrew}" ${TARGET_SITE_URL:+--target-site-url "$TARGET_SITE_URL"}
+
+      - name: 📋 Summary
+        if: always()
+        run: |
+          echo "### 🎮 Driver: San Francisco Switch Port (DRVSF-NX, SD package)" >> $GITHUB_STEP_SUMMARY
+          echo "- **زمان اجرا:** $(date -u)" >> $GITHUB_STEP_SUMMARY
+          echo "- **پلتفرم:** ${{ github.event.inputs.platform }}" >> $GITHUB_STEP_SUMMARY
+          ls -la publish/* 2>/dev/null >> $GITHUB_STEP_SUMMARY || true

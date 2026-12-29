@@ -1,0 +1,32 @@
+{
+  "drvsf": {
+    "title": "Driver: San Francisco",
+    "folder": "drvsf-nx",
+    "version": "1.0.0",
+    "portRepo": "YottaImoto/DRVSF-NX",
+    "releaseTag": "v1.0.0",
+    "releaseAsset": "DRVSF-NX-1.0.0.zip",
+    "portUrl": "https://github.com/YottaImoto/DRVSF-NX/releases/download/v1.0.0/DRVSF-NX-1.0.0.zip",
+    "portSource": "https://github.com/YottaImoto/DRVSF-NX",
+    "gameTitleId": "5553087E",
+    "gameMediaId": "24746DEA",
+    "downloadUrl": "",
+    "downloadUrls": [],
+    "platformDefault": "Homebrew",
+    "format": "ZIP",
+    "requiredFirmware": "Atmosphère + Homebrew Menu (title takeover؛ اجرا از آلبوم ممکن نیست)",
+    "ignSlug": "driver-san-francisco",
+    "steamQuery": "Driver San Francisco",
+    "developer": "Ubisoft Reflections",
+    "publisherDefault": "Ubisoft",
+    "releaseDate": "2011-09-06",
+    "genres": [
+      "Racing",
+      "Action",
+      "Adventure",
+      "Open World"
+    ],
+    "description": "Driver: San Francisco (Xbox 360) statically recompiled to ARM64 with ReXGlue for the original Nintendo Switch (native homebrew, no emulator). This release is an SD-card package (v1.0.0) built from the user's own Xbox 360 copy of the game (Title ID 5553087E, Media ID 24746DEA): extract `switch/drvsf-nx/` to the root of the SD card, copy your game files (`Default.xex`, `Install/`, `Locale/`, `media/`) into `switch/drvsf-nx/game_root/`, then start `drvsf-nx.nro` from the Homebrew Menu on Atmosphère by holding R while starting an installed game (not from the album). The package holds the NRO, the shader caches and the port's config. A 4-core NSP forwarder is recommended for best performance.",
+    "brand": "ninten2.ir"
+  }
+}

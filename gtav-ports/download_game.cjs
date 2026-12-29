@@ -209,7 +209,7 @@ function findGameFiles(searchRoot) {
     }
 
     // 2. disc images (.iso) + Title Update 27 (an STFS package, any name)
-    const files = walkFiles(searchRoot);
+    let files = walkFiles(searchRoot);
     const isos = files.filter((f) => /\.iso$/i.test(path.basename(f)));
     if (!isos.length) return null;
     const byDir = new Map();
@@ -217,7 +217,26 @@ function findGameFiles(searchRoot) {
         const d = path.dirname(iso);
         byDir.set(d, (byDir.get(d) || 0) + 1);
     }
-    const isoDir = [...byDir.entries()].sort((a, b) => b[1] - a[1])[0][0];
+    let isoDir = [...byDir.entries()].sort((a, b) => b[1] - a[1])[0][0];
+
+    // The archive.org RAR holds two multi-volume RAR sets (Install + Play disc), so the two
+    // .iso images come out of separate inner archives (hr-gta5x360d1.rar.extracted and ...d2...).
+    // Move them into one folder: the build needs both discs next to each other.
+    if (byDir.size > 1) {
+        console.log(`    📁 Moving the disc images into one folder (${path.relative(searchRoot, isoDir) || '.'})...`);
+        for (const iso of isos) {
+            const target = path.join(isoDir, path.basename(iso));
+            if (path.resolve(iso) === path.resolve(target)) continue;
+            if (fs.existsSync(target)) fs.rmSync(target, { force: true });
+            try {
+                fs.renameSync(iso, target);
+            } catch {
+                fs.copyFileSync(iso, target);
+                fs.unlinkSync(iso);
+            }
+        }
+        files = walkFiles(searchRoot);
+    }
 
     const updatesInDir = fs
         .readdirSync(isoDir)
@@ -225,13 +244,18 @@ function findGameFiles(searchRoot) {
         .filter((f) => !/\.iso$/i.test(f) && isStfs(f));
     let update = updatesInDir[0] || null;
     if (!update) {
-        const elsewhere = files.find((f) => !/\.iso$/i.test(f) && f !== isoDir && isStfs(f));
+        const elsewhere = files.find((f) => !/\.iso$/i.test(f) && isStfs(f));
         if (elsewhere) {
-            // game_folder.py looks one level deep in the data folder: copy the update next to the discs
+            // game_folder.py looks one level deep in the data folder: put the update next to the discs
             const target = path.join(isoDir, path.basename(elsewhere));
             if (path.resolve(elsewhere) !== path.resolve(target)) {
-                console.log(`    📁 Copying the Title Update (${path.basename(elsewhere)}) next to the disc images...`);
-                fs.copyFileSync(elsewhere, target);
+                console.log(`    📁 Moving the Title Update (${path.basename(elsewhere)}) next to the disc images...`);
+                try {
+                    fs.renameSync(elsewhere, target);
+                } catch {
+                    fs.copyFileSync(elsewhere, target);
+                    fs.unlinkSync(elsewhere);
+                }
             }
             update = target;
         }
@@ -239,7 +263,7 @@ function findGameFiles(searchRoot) {
     return {
         dir: isoDir,
         layout: 'discs',
-        isos: byDir.get(isoDir),
+        isos: isos.length,
         update: update ? path.basename(update) : null,
     };
 }
