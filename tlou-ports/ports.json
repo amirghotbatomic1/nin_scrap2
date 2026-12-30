@@ -1,0 +1,33 @@
+{
+  "tlou": {
+    "title": "The Last of Us Remastered",
+    "folder": "tlou-nx",
+    "version": "0.1.3",
+    "portRepo": "LoLrD/tlou-nx",
+    "releaseTag": "v0.1.3",
+    "portUrl": "https://github.com/LoLrD/tlou-nx/archive/refs/tags/v0.1.3.tar.gz",
+    "portSource": "https://github.com/LoLrD/tlou-nx",
+    "dockerImage": "tlou-nx-build",
+    "programId": "0100544C4F550000",
+    "disc": "CUSA00557",
+    "gameUpdate": "1.11",
+    "downloadUrl": "",
+    "downloadUrls": [],
+    "platformDefault": "Homebrew",
+    "format": "ZIP",
+    "requiredFirmware": "Atmosphère + Homebrew Menu (title takeover؛ آیکون NSP اختیاری است و sigpatches می‌خواهد)",
+    "ignSlug": "the-last-of-us-remastered",
+    "steamQuery": "The Last of Us Remastered",
+    "developer": "Naughty Dog",
+    "publisherDefault": "Sony Computer Entertainment",
+    "releaseDate": "2014-07-29",
+    "genres": [
+      "Action",
+      "Adventure",
+      "Survival",
+      "Third-Person Shooter"
+    ],
+    "description": "The Last of Us Remastered (PS4, disc CUSA00557 with update 1.11) statically recompiled to ARM64 for the first Nintendo Switch by LoLrD/tlou-nx (native homebrew, no emulator; work in progress, the story is playable up to Tommy's dam). This release is an SD-card package (v0.1.3) built from the user's own PS4 dump: extract `switch/tlou-nx/` to the root of the SD card, then start `tlou-nx.nro` from the Homebrew Menu on Atmosphère (hold R while starting a game, not from the album). The package holds the NRO, the shader cache (`tlou-nx-shaders.bin`) and the game packed for the Switch. When `prod.keys` is given, it also holds an optional HOME-menu icon NSP (`The Last of Us Remastered.nsp`, needs signature patches) that starts the game from the card with all four cores. Settings open with L + R + Minus in the game. Saves, `tlou-nx.toml` and `log.txt` are written to `/switch/tlou-nx`. Uses about 23 GB of SD card space.",
+    "brand": "ninten2.ir"
+  }
+}

@@ -1,0 +1,272 @@
+name: 🎮 The Last of Us Remastered Switch Port (tlou-nx, SD package + direct host + site)
+
+# Builds the native Switch port of The Last of Us Remastered (PS4, LoLrD/tlou-nx) from the user's
+# own game dump, like the GTA V / Driver: San Francisco / Shank pipelines, and publishes it the
+# same way sync_games does:
+#   1. prepare (ubuntu): downloads the tlou-nx source (tag v0.1.3) and the user's own PS4 dump
+#      (disc CUSA00557 with update 1.11: eboot.bin, data.psarc, patch.psarc, build/ps4/main/,
+#      sce_module/, sce_sys/), extracts everything
+#   2. build (ubuntu, Docker): runs the upstream ./build.sh inside its tlou-nx-build Docker image
+#      (codegen, compile, pack, ready sounds, shaders, link, movies; hours), then ./build.sh --icon
+#      when PROD_KEYS gives a prod.keys, stages switch/tlou-nx/ (+ icon NSP) and zips it
+#   3. publish (ubuntu): IGN/Steam metadata + screenshots + trailer, password-protected archive
+#      parts (2 GB each) on the direct host (Homebrew/The_Last_of_Us_Remastered/Base_Game/), and
+#      the game page
+#
+# Secrets: SITE_URL, SYNC_API_TOKEN, HOST_UPLOAD_URL, HOST_UPLOAD_TOKEN, ZIP_PASSWORD
+#          (+ optional PROD_KEYS / PROD_KEYS_B64 for the HOME-menu icon NSP)
+
+on:
+  workflow_dispatch:
+    inputs:
+      game_url:
+        description: 'The Last of Us Remastered — your own PS4 dump link (zip/rar/7z/tar with eboot.bin, data.psarc, patch.psarc, build/ps4/main/, sce_module/, sce_sys/; clear it to skip)'
+        required: false
+        default: ''
+        type: string
+      port_url:
+        description: 'tlou-nx source link (prefilled with LoLrD/tlou-nx v0.1.3 source tarball)'
+        required: false
+        default: 'https://github.com/LoLrD/tlou-nx/archive/refs/tags/v0.1.3.tar.gz'
+        type: string
+      prod_keys_url:
+        description: 'prod.keys link for the optional icon NSP (prefilled with the site page; not used when the PROD_KEYS secret is set)'
+        required: false
+        default: 'https://ninten2.ir/emulators/switch-firmware-keys/download/22'
+        type: string
+      site_url:
+        description: 'Existing page on the site to replace its download links (optional, e.g. https://ninten2.ir/downloads/the-last-of-us-remastered)'
+        required: false
+        type: string
+      platform:
+        description: '🎮 پلتفرم عنوان'
+        required: false
+        default: 'Homebrew'
+        type: choice
+        options:
+          - 'Homebrew'
+          - 'Nintendo Switch'
+          - 'Nintendo Switch 2'
+      force_reupload:
+        description: 'Force uploading the archive parts again (skip reusing files already on the cloud)'
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  # ---------------------------------------------------------------- 1. download source + game dump
+  prepare:
+    name: 📥 Download tlou-nx source + PS4 dump
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 🔎 Locate The Last of Us port scripts
+        shell: bash
+        run: |
+          DIR=""
+          for d in scripts/youtube-downloader/tlou-ports tlou-ports . scripts; do
+            if [ -f "$d/download_game.cjs" ] && [ -f "$d/build_package.cjs" ]; then DIR="$d"; break; fi
+          done
+          if [ -z "$DIR" ]; then
+            echo "❌ The tlou-ports folder was not found in this repository."
+            echo "   Copy scripts/youtube-downloader/tlou-ports (and shank-ports) next to this repo's sync_games.cjs."
+            exit 1
+          fi
+          echo "TLOU_DIR=$DIR" >> "$GITHUB_ENV"
+          echo "📁 Using The Last of Us port scripts from: $DIR"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install download tools (aria2, 7z, unrar, zip, unzip)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y aria2 p7zip-full unrar zip unzip || sudo apt-get install -y aria2 p7zip-full unrar-free zip unzip
+          pip install gdown || pip3 install gdown || true
+
+      - name: Download tlou-nx source + PS4 dump
+        env:
+          URL: ${{ github.event.inputs.game_url }}
+          PORT_URL: ${{ github.event.inputs.port_url }}
+        run: |
+          node "$TLOU_DIR/download_game.cjs" --port tlou --url "$URL" --port-url "$PORT_URL" --out build/inputs/tlou
+
+      - name: 📦 Upload prepared inputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tlou-input
+          path: build/inputs/tlou
+          compression-level: 0
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------- 2. build the SD package (ZIP)
+  build:
+    name: 🔧 Build SD package (./build.sh in Docker + zip)
+    needs: [prepare]
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 🔎 Locate The Last of Us port scripts
+        shell: bash
+        run: |
+          DIR=""
+          for d in scripts/youtube-downloader/tlou-ports tlou-ports . scripts; do
+            if [ -f "$d/build_package.cjs" ] && [ -f "$d/download_game.cjs" ]; then DIR="$d"; break; fi
+          done
+          if [ -z "$DIR" ]; then
+            echo "❌ The tlou-ports folder was not found in this repository."
+            exit 1
+          fi
+          echo "TLOU_DIR=$DIR" >> "$GITHUB_ENV"
+          echo "SHANK_DIR=$(dirname "$DIR")/shank-ports" >> "$GITHUB_ENV"
+          echo "📁 Using The Last of Us port scripts from: $DIR"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Free disk space (keeps Docker)
+        shell: bash
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          sudo apt-get clean
+          df -h /
+
+      - name: Check Docker
+        shell: bash
+        run: |
+          docker --version
+          docker info >/dev/null || { echo "::error::Docker daemon is not available in this job"; exit 1; }
+
+      - name: Download prepared inputs
+        uses: actions/download-artifact@v4
+        with:
+          name: tlou-input
+          path: inputs/tlou
+
+      - name: Check the dump link was given
+        shell: bash
+        run: |
+          if [ ! -f inputs/tlou/input.json ]; then
+            echo "::error::inputs/tlou/input.json is missing (the prepare job failed)"
+            exit 1
+          fi
+          if node -e "process.exit(require('./inputs/tlou/input.json').skip ? 0 : 1)"; then
+            echo "⏭️  No game dump link given, skipping the build."
+            echo "SKIP_BUILD=1" >> "$GITHUB_ENV"
+          fi
+          cat inputs/tlou/input.json
+
+      - name: Prepare prod.keys (optional, PROD_KEYS secret else the site link)
+        if: env.SKIP_BUILD != '1'
+        shell: bash
+        env:
+          PROD_KEYS_B64: ${{ secrets.PROD_KEYS_B64 }}
+          PROD_KEYS: ${{ secrets.PROD_KEYS }}
+          PROD_KEYS_URL: ${{ github.event.inputs.prod_keys_url }}
+        run: |
+          if [ -n "$PROD_KEYS_B64" ]; then
+            printf '%s' "$PROD_KEYS_B64" | base64 -d > prod.keys
+            echo "prod.keys written from secret PROD_KEYS_B64"
+          elif [ -n "$PROD_KEYS" ]; then
+            printf '%s' "$PROD_KEYS" > prod.keys
+            echo "prod.keys written from secret PROD_KEYS"
+          else
+            url="${PROD_KEYS_URL:-https://ninten2.ir/emulators/switch-firmware-keys/download/22}"
+            node "$SHANK_DIR/fetch_keys.cjs" --url "$url" --out prod.keys || true
+          fi
+          if [ -s prod.keys ]; then
+            echo "KEYS_FILE=$PWD/prod.keys" >> "$GITHUB_ENV"
+          else
+            echo "⚠️ No prod.keys: the optional HOME-menu icon NSP will be skipped."
+          fi
+
+      - name: Build The Last of Us Remastered SD package
+        if: env.SKIP_BUILD != '1'
+        shell: bash
+        run: |
+          set -o pipefail
+          node "$TLOU_DIR/build_package.cjs" --port tlou --input inputs/tlou --work work/tlou --out out/tlou \
+            ${KEYS_FILE:+--keys "$KEYS_FILE"} 2>&1 | tee build-tlou.log
+
+      - name: 📦 Upload The Last of Us Remastered SD package
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tlou-package
+          path: out/tlou
+          compression-level: 0
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------- 3. publish like sync_games
+  publish:
+    name: ☁️ Direct host + site (IGN data)
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      SITE_URL: ${{ vars.SITE_URL || secrets.SITE_URL }}
+      SYNC_API_TOKEN: ${{ secrets.SYNC_API_TOKEN || vars.SYNC_API_TOKEN }}
+      HOST_UPLOAD_URL: ${{ secrets.HOST_UPLOAD_URL }}
+      HOST_UPLOAD_TOKEN: ${{ secrets.HOST_UPLOAD_TOKEN }}
+      HOST_UPLOAD_CONCURRENCY: ${{ vars.HOST_UPLOAD_CONCURRENCY || '8' }}
+      HOST_UPLOAD_PRIMARY: ${{ vars.HOST_UPLOAD_PRIMARY || 'true' }}
+      ZIP_PASSWORD: ${{ vars.ZIP_PASSWORD || secrets.ZIP_PASSWORD }}
+      FORCE_REUPLOAD: ${{ github.event.inputs.force_reupload }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 🔎 Locate The Last of Us port scripts
+        shell: bash
+        run: |
+          DIR=""
+          for d in scripts/youtube-downloader/tlou-ports tlou-ports . scripts; do
+            if [ -f "$d/publish_port.cjs" ] && [ -f "$d/download_game.cjs" ]; then DIR="$d"; break; fi
+          done
+          if [ -z "$DIR" ]; then
+            echo "❌ The tlou-ports folder was not found in this repository."
+            exit 1
+          fi
+          echo "TLOU_DIR=$DIR" >> "$GITHUB_ENV"
+          echo "📁 Using The Last of Us port scripts from: $DIR"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install archive tools (rar, 7z, zip)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rar unrar p7zip-full zip unzip
+
+      - name: Download built SD package
+        uses: actions/download-artifact@v4
+        with:
+          name: tlou-package
+          path: downloaded/tlou
+
+      - name: Publish The Last of Us Remastered (metadata + cloud + site page)
+        env:
+          TARGET_SITE_URL: ${{ github.event.inputs.site_url }}
+          PLATFORM: ${{ github.event.inputs.platform }}
+        run: |
+          if [ ! -f downloaded/tlou/built.json ]; then echo "The SD package was not built, skipping"; exit 0; fi
+          PKG=$(node -p "require('./downloaded/tlou/built.json').package")
+          node "$TLOU_DIR/publish_port.cjs" \
+            --port tlou --package "downloaded/tlou/$PKG" --out publish/tlou \
+            --part-size-mb 2048 \
+            --platform "${PLATFORM:-Homebrew}" ${TARGET_SITE_URL:+--target-site-url "$TARGET_SITE_URL"}
+
+      - name: 📋 Summary
+        if: always()
+        run: |
+          echo "### 🎮 The Last of Us Remastered Switch Port (tlou-nx, SD package)" >> $GITHUB_STEP_SUMMARY
+          echo "- **زمان اجرا:** $(date -u)" >> $GITHUB_STEP_SUMMARY
+          echo "- **پلتفرم:** ${{ github.event.inputs.platform }}" >> $GITHUB_STEP_SUMMARY
+          ls -la publish/* 2>/dev/null >> $GITHUB_STEP_SUMMARY || true

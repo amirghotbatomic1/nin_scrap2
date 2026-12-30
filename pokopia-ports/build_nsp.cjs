@@ -22,7 +22,16 @@
  * Usage:
  *   node build_nsp.cjs --port pokopia --input inputs/pokopia --keys prod.keys \
  *        --work work/pokopia --out out/pokopia [--skip-movies] [--skip-pictures] \
- *        [--shader-jobs N] [--mem-gib N] [--icon icon.jpg]
+ *        [--shader-jobs N] [--mem-gib N] [--icon icon.jpg] [--stage all]
+ *
+ * --stage runs one part of the build (for separate CI jobs that each have their own time limit):
+ *   all              the full build (default)
+ *   shaders-extract  step 4a: o2n_shextract.py -> <work>/shaders/extract
+ *   shaders-build    step 4b: o2n_shbuild.py -> <work>/packs/shaders.pack
+ *   movies           step 5a: o2n_movies.py -> <work>/packs/movies.pack
+ *   pictures         step 5b: o2n_pictures.py -> <work>/packs/pictures.pack
+ *   pack             steps 6-7: local.ini + pack-game.py + icon -> <out>/...nsp + built.json
+ *                    (uses the packs already in <work>/packs and needs --keys)
  */
 
 const fs = require('fs');
@@ -197,6 +206,16 @@ async function run_() {
     const cfg = portConfig(portId);
     const updateVersion = String(cfg.updateVersion);
 
+    const stage = String(params.stage || 'all').toLowerCase();
+    const stages = ['all', 'shaders-extract', 'shaders-build', 'movies', 'pictures', 'pack'];
+    if (!stages.includes(stage)) throw new Error(`Unknown --stage "${stage}" (use: ${stages.join(', ')})`);
+    const doExtract = stage === 'all' || stage === 'shaders-extract';
+    const doShaderBuild = stage === 'all' || stage === 'shaders-build';
+    const doMovies = stage === 'all' || stage === 'movies';
+    const doPictures = stage === 'all' || stage === 'pictures';
+    const doPack = stage === 'all' || stage === 'pack';
+    const needDump = stage !== 'shaders-build';
+
     const inputDir = path.resolve(params.input || path.join('inputs', portId));
     const workDir = ensureDir(path.resolve(params.work || path.join('work', portId)));
     const outDir = ensureDir(path.resolve(params.out || path.join('out', portId)));
@@ -207,7 +226,7 @@ async function run_() {
     const shaderJobs = params['shader-jobs'] ? String(params['shader-jobs']) : null;
     const memGib = params['mem-gib'] ? String(params['mem-gib']) : null;
 
-    console.log(`\n🎮 Building ${cfg.title} NSP (${cfg.ounceRepo} ${cfg.ounceTag}, title ${cfg.nspTitleId}, v${cfg.version})`);
+    console.log(`\n🎮 Building ${cfg.title} NSP (${cfg.ounceRepo} ${cfg.ounceTag}, title ${cfg.nspTitleId}, v${cfg.version}) — stage: ${stage}`);
 
     const inputFile = path.join(inputDir, 'input.json');
     if (!fs.existsSync(inputFile)) throw new Error(`input.json was not found in ${inputDir} (run download_game.cjs first).`);
@@ -216,8 +235,11 @@ async function run_() {
         console.log(`⏭️  ${cfg.title}: input was marked skip, nothing to build.`);
         return;
     }
-    if (!keysPath || !fs.existsSync(keysPath)) throw new Error('--keys (prod.keys) was not found.');
-    const keysAbs = path.resolve(keysPath);
+    let keysAbs = '';
+    if (doPack) {
+        if (!keysPath || !fs.existsSync(keysPath)) throw new Error('--keys (prod.keys) was not found.');
+        keysAbs = path.resolve(keysPath);
+    }
 
     // ---------------------------------------------------------------- 1. Ounce2NX checkout + toolkit
     const repoDir = path.join(workDir, 'ounce2nx');
@@ -294,108 +316,143 @@ async function run_() {
     }
 
     // ---------------------------------------------------------------- 3. dump
-    let dumpDir;
-    if (input.nup) {
-        const nupPath = path.resolve(inputDir, input.nup);
-        if (!fs.existsSync(nupPath)) throw new Error(`NUP file not found: ${nupPath}`);
-        dumpDir = path.join(workDir, 'dump');
-        rmrf(dumpDir);
-        console.log(`    📦 Extracting the NUP (update ${updateVersion})...`);
-        const st = run(vpy, ['-I', 'tools/host/o2n_nup.py', 'extract', nupPath, dumpDir, '--version', updateVersion], {
-            cwd: repoDir,
-        });
-        if (st !== 0) throw new Error(`o2n_nup.py failed (exit ${st})`);
+    let dumpDir = '';
+    let exefsDir = '';
+    let romfsDir = '';
+    let dlcDir = '';
+    let hasDlc = false;
+    if (needDump) {
+        if (input.nup) {
+            const nupPath = path.resolve(inputDir, input.nup);
+            if (!fs.existsSync(nupPath)) throw new Error(`NUP file not found: ${nupPath}`);
+            dumpDir = path.join(workDir, 'dump');
+            rmrf(dumpDir);
+            console.log(`    📦 Extracting the NUP (update ${updateVersion})...`);
+            const st = run(vpy, ['-I', 'tools/host/o2n_nup.py', 'extract', nupPath, dumpDir, '--version', updateVersion], {
+                cwd: repoDir,
+            });
+            if (st !== 0) throw new Error(`o2n_nup.py failed (exit ${st})`);
+        } else {
+            dumpDir = path.resolve(inputDir, input.dumpDir || 'dump');
+        }
+        exefsDir = path.join(dumpDir, 'updates', updateVersion, 'exefs');
+        romfsDir = path.join(dumpDir, 'updates', updateVersion, 'romfs');
+        if (!fs.existsSync(path.join(exefsDir, 'main')) || !fs.existsSync(path.join(exefsDir, 'main.npdm'))) {
+            throw new Error(`No exefs (main + main.npdm) at ${exefsDir}.`);
+        }
+        if (!fs.existsSync(romfsDir)) throw new Error(`No romfs folder next to the exefs: ${romfsDir}`);
+        const haveId = mainModuleId(exefsDir);
+        if (cfg.moduleId && haveId && haveId !== String(cfg.moduleId).toLowerCase()) {
+            throw new Error(
+                `This dump is not update ${cfg.version} (${updateVersion}): main build ID is ${haveId}, the profile's is ${cfg.moduleId}.`
+            );
+        }
+        dlcDir = path.join(dumpDir, 'dlc');
+        hasDlc = fs.existsSync(dlcDir);
+        console.log(`    ✅ Dump ready: ${path.relative(workDir, dumpDir)}${hasDlc ? ' (with DLC)' : ''}`);
     } else {
-        dumpDir = path.resolve(inputDir, input.dumpDir || 'dump');
+        console.log('    ⏭️  Dump not needed for this stage.');
     }
-    const exefsDir = path.join(dumpDir, 'updates', updateVersion, 'exefs');
-    const romfsDir = path.join(dumpDir, 'updates', updateVersion, 'romfs');
-    if (!fs.existsSync(path.join(exefsDir, 'main')) || !fs.existsSync(path.join(exefsDir, 'main.npdm'))) {
-        throw new Error(`No exefs (main + main.npdm) at ${exefsDir}.`);
-    }
-    if (!fs.existsSync(romfsDir)) throw new Error(`No romfs folder next to the exefs: ${romfsDir}`);
-    const haveId = mainModuleId(exefsDir);
-    if (cfg.moduleId && haveId && haveId !== String(cfg.moduleId).toLowerCase()) {
-        throw new Error(
-            `This dump is not update ${cfg.version} (${updateVersion}): main build ID is ${haveId}, the profile's is ${cfg.moduleId}.`
-        );
-    }
-    const dlcDir = path.join(dumpDir, 'dlc');
-    const hasDlc = fs.existsSync(dlcDir);
-    console.log(`    ✅ Dump ready: ${path.relative(workDir, dumpDir)}${hasDlc ? ' (with DLC)' : ''}`);
 
     // ---------------------------------------------------------------- 4. shader pack
     const packsDir = ensureDir(path.join(workDir, 'packs'));
     const shaderPack = path.join(packsDir, 'shaders.pack');
+    const extractDir = path.join(workDir, 'shaders', 'extract');
+    const shaderWork = path.join(workDir, 'shaders', 'build');
     if (skipShaders) {
         console.log('    ⏭️  Shader pack skipped (--skip-shaders): the game will start but draw nothing.');
     } else {
-        const extractDir = path.join(workDir, 'shaders', 'extract');
-        const shaderWork = path.join(workDir, 'shaders', 'build');
-        rmrf(extractDir);
-        console.log('    🔍 Extracting the shaders from the dump...');
-        const extractArgs = ['-I', 'tools/shaders/o2n_shextract.py'];
-        for (const d of dlcRomfsArgs(hasDlc ? dlcDir : null)) {
-            extractArgs.push('--romfs', `${d.label}=${d.dir}`);
+        if (doExtract) {
+            rmrf(extractDir);
+            console.log('    🔍 Extracting the shaders from the dump...');
+            const extractArgs = ['-I', 'tools/shaders/o2n_shextract.py'];
+            for (const d of dlcRomfsArgs(hasDlc ? dlcDir : null)) {
+                extractArgs.push('--romfs', `${d.label}=${d.dir}`);
+            }
+            extractArgs.push(exefsDir, romfsDir, extractDir);
+            const st = run(vpy, extractArgs, { cwd: repoDir });
+            if (st !== 0) throw new Error(`o2n_shextract.py failed (exit ${st})`);
+            if (stage === 'shaders-extract') {
+                console.log('    ✅ Shader extraction done (stage: shaders-extract).');
+                return;
+            }
         }
-        extractArgs.push(exefsDir, romfsDir, extractDir);
-        let st = run(vpy, extractArgs, { cwd: repoDir });
-        if (st !== 0) throw new Error(`o2n_shextract.py failed (exit ${st})`);
-        const shArgs = ['-I', 'tools/shaders/o2n_shbuild.py', '--profile', `games/${cfg.folder}`, '--pack', shaderPack];
-        if (shaderJobs) shArgs.push('-j', shaderJobs);
-        if (memGib) shArgs.push('--mem-gib', memGib);
-        shArgs.push(extractDir, shaderWork);
-        console.log('    🔧 Translating and compiling the shaders (this is the long step)...');
-        st = run('python3', shArgs, { cwd: repoDir });
-        if (st === 3) {
-            console.warn('    ⚠️  Some shaders did not build (see shaders/build/failed.txt); the pack holds the others.');
-        } else if (st !== 0) {
-            throw new Error(`o2n_shbuild.py failed (exit ${st})`);
+        if (doShaderBuild) {
+            if (!fs.existsSync(extractDir)) {
+                throw new Error(`The extracted shaders were not found in ${extractDir} (run the shaders-extract stage first).`);
+            }
+            const shArgs = ['-I', 'tools/shaders/o2n_shbuild.py', '--profile', `games/${cfg.folder}`, '--pack', shaderPack];
+            if (shaderJobs) shArgs.push('-j', shaderJobs);
+            if (memGib) shArgs.push('--mem-gib', memGib);
+            shArgs.push(extractDir, shaderWork);
+            console.log('    🔧 Translating and compiling the shaders (this is the long step)...');
+            const st = run('python3', shArgs, { cwd: repoDir });
+            if (st === 3) {
+                console.warn('    ⚠️  Some shaders did not build (see shaders/build/failed.txt); the pack holds the others.');
+            } else if (st !== 0) {
+                throw new Error(`o2n_shbuild.py failed (exit ${st})`);
+            }
+            if (!fs.existsSync(shaderPack)) throw new Error('The shader pack was not written.');
+            console.log(`    ✅ Shader pack ready (${formatBytes(fs.statSync(shaderPack).size)})`);
         }
-        if (!fs.existsSync(shaderPack)) throw new Error('The shader pack was not written.');
-        console.log(`    ✅ Shader pack ready (${formatBytes(fs.statSync(shaderPack).size)})`);
+        if (!doExtract && !doShaderBuild) {
+            console.log('    ⏭️  Shader pack step skipped for this stage.');
+        }
     }
 
     // ---------------------------------------------------------------- 5. movie pack + menu pictures
     const moviePack = path.join(packsDir, 'movies.pack');
-    rmrf(moviePack);
-    if (skipMovies) {
-        console.log('    ⏭️  Movie pack skipped (--skip-movies).');
-    } else {
-        console.log('    🎞️  Building the movie pack (1280x720, 30 fps)...');
-        const st = run(
-            vpy,
-            ['-I', 'tools/host/o2n_movies.py', '--max', '1280x720', '--fps', '30', '--pack', moviePack, romfsDir, path.join(workDir, 'movies')],
-            { cwd: repoDir }
-        );
-        if (st !== 0 || !fs.existsSync(moviePack) || fs.statSync(moviePack).size === 0) {
-            console.warn('    ⚠️  Movie pack was not built; continuing without it.');
-            rmrf(moviePack);
+    if (doMovies) {
+        rmrf(moviePack);
+        if (skipMovies) {
+            console.log('    ⏭️  Movie pack skipped (--skip-movies).');
         } else {
-            console.log(`    ✅ Movie pack ready (${formatBytes(fs.statSync(moviePack).size)})`);
+            console.log('    🎞️  Building the movie pack (1280x720, 30 fps)...');
+            const st = run(
+                vpy,
+                ['-I', 'tools/host/o2n_movies.py', '--max', '1280x720', '--fps', '30', '--pack', moviePack, romfsDir, path.join(workDir, 'movies')],
+                { cwd: repoDir }
+            );
+            if (st !== 0 || !fs.existsSync(moviePack) || fs.statSync(moviePack).size === 0) {
+                console.warn('    ⚠️  Movie pack was not built; continuing without it.');
+                rmrf(moviePack);
+            } else {
+                console.log(`    ✅ Movie pack ready (${formatBytes(fs.statSync(moviePack).size)})`);
+            }
         }
+    } else {
+        console.log('    ⏭️  Movie pack step skipped for this stage.');
     }
 
     const picturesPack = path.join(packsDir, 'pictures.pack');
-    rmrf(picturesPack);
-    const picturesProfile = readProfilePictures(path.join(profileDir, 'profile.ini'));
-    if (skipPictures) {
-        console.log('    ⏭️  Menu pictures skipped (--skip-pictures).');
-    } else if (!picturesProfile) {
-        console.log('    ℹ️  The profile has no picture_pack; no menu pictures.');
-    } else {
-        console.log('    🖼️  Building the menu picture pack...');
-        const pArgs = ['-I', 'tools/host/o2n_pictures.py'];
-        for (const glob of picturesProfile.files) pArgs.push('--files', glob);
-        if (picturesProfile.table) pArgs.push('--table', picturesProfile.table);
-        pArgs.push('--pack', picturesPack, romfsDir, path.join(workDir, 'pictures'));
-        const st = run(vpy, pArgs, { cwd: repoDir });
-        if (st !== 0 || !fs.existsSync(picturesPack) || fs.statSync(picturesPack).size === 0) {
-            console.warn('    ⚠️  Picture pack was not built; continuing without it.');
-            rmrf(picturesPack);
+    if (doPictures) {
+        rmrf(picturesPack);
+        const picturesProfile = readProfilePictures(path.join(profileDir, 'profile.ini'));
+        if (skipPictures) {
+            console.log('    ⏭️  Menu pictures skipped (--skip-pictures).');
+        } else if (!picturesProfile) {
+            console.log('    ℹ️  The profile has no picture_pack; no menu pictures.');
         } else {
-            console.log(`    ✅ Picture pack ready (${formatBytes(fs.statSync(picturesPack).size)})`);
+            console.log('    🖼️  Building the menu picture pack...');
+            const pArgs = ['-I', 'tools/host/o2n_pictures.py'];
+            for (const glob of picturesProfile.files) pArgs.push('--files', glob);
+            if (picturesProfile.table) pArgs.push('--table', picturesProfile.table);
+            pArgs.push('--pack', picturesPack, romfsDir, path.join(workDir, 'pictures'));
+            const st = run(vpy, pArgs, { cwd: repoDir });
+            if (st !== 0 || !fs.existsSync(picturesPack) || fs.statSync(picturesPack).size === 0) {
+                console.warn('    ⚠️  Picture pack was not built; continuing without it.');
+                rmrf(picturesPack);
+            } else {
+                console.log(`    ✅ Picture pack ready (${formatBytes(fs.statSync(picturesPack).size)})`);
+            }
         }
+    } else {
+        console.log('    ⏭️  Menu pictures step skipped for this stage.');
+    }
+
+    if (!doPack) {
+        console.log(`    ✅ Stage "${stage}" done.`);
+        return;
     }
 
     // ---------------------------------------------------------------- 5b. home-screen icon (branded with the site name)

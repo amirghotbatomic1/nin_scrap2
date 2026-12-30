@@ -5,11 +5,17 @@ name: 🎮 Pokemon Pokopia Switch Port (Ounce2NX, NSP + direct host + site)
 # the same way sync_games does:
 #   1. prepare (ubuntu): downloads the Ounce2NX source + Linux toolkit of the tag in ports.json and
 #      the user's own dump of Pokopia update 2.0.1a (zip/rar/7z/tar or .nup), extracts everything
-#   2. build (ubuntu-22.04): builds the packed title with Ounce2NX's pack-game.py: shader pack
-#      (o2n_shextract + o2n_shbuild), movie pack, menu pictures, then hacBrewPack with prod.keys
-#      (PROD_KEYS / PROD_KEYS_B64 secret, else the site keys link)
-#   3. publish (ubuntu): IGN metadata + screenshots + trailer, password-protected archive parts on
+#   2. shaders-extract (ubuntu-22.04): extracts the shaders from the dump (o2n_shextract.py)
+#   3. shaders-build (ubuntu-22.04): compiles the shader pack (o2n_shbuild.py — the long step)
+#   4. movies (ubuntu-22.04): builds the movie pack (o2n_movies.py)
+#   5. pictures (ubuntu-22.04): builds the menu picture pack (o2n_pictures.py)
+#   6. pack (ubuntu-22.04): writes local.ini, draws the icon and packs the NSP with pack-game.py
+#      (hacBrewPack, PROD_KEYS / PROD_KEYS_B64 secret, else the site keys link)
+#   7. publish (ubuntu): IGN metadata + screenshots + trailer, password-protected archive parts on
 #      the direct host (Nintendo_Switch/Pokemon_Pokopia/Base_Game/), and the game page
+#
+# Every long build step is its own job, so each one gets its own GitHub time limit (6 hours) and
+# the steps can run in parallel (extract / movies / pictures) without one timeout stopping all.
 #
 # Secrets: SITE_URL, SYNC_API_TOKEN, HOST_UPLOAD_URL, HOST_UPLOAD_TOKEN, ZIP_PASSWORD
 #          (+ optional PROD_KEYS / PROD_KEYS_B64)
@@ -86,6 +92,18 @@ jobs:
         run: |
           node "$POK_DIR/download_game.cjs" --port pokopia --url "$URL" --out build/inputs/pokopia
 
+      - name: 📦 Upload Ounce2NX source + toolkit (small, for stages without the dump)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pokopia-source
+          path: |
+            build/inputs/pokopia/input.json
+            build/inputs/pokopia/ounce
+            build/inputs/pokopia/toolkit
+          compression-level: 0
+          if-no-files-found: warn
+
       - name: 📦 Upload prepared inputs
         if: always()
         uses: actions/upload-artifact@v4
@@ -95,12 +113,291 @@ jobs:
           compression-level: 0
           if-no-files-found: warn
 
-  # ---------------------------------------------------------------- 2. build the NSP (Ounce2NX)
-  build:
-    name: 🔧 Build NSP (Ounce2NX pack-game)
+  # ---------------------------------------------------------------- 2. extract shaders from the dump
+  shaders-extract:
+    name: 🔍 Extract shaders (o2n_shextract)
     needs: prepare
     runs-on: ubuntu-22.04
-    timeout-minutes: 350
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 🔎 Locate the Pokopia pipeline scripts
+        shell: bash
+        run: |
+          DIR=""
+          for d in scripts/youtube-downloader/pokopia-ports pokopia-ports . scripts; do
+            if [ -f "$d/build_nsp.cjs" ]; then DIR="$d"; break; fi
+          done
+          if [ -z "$DIR" ]; then echo "❌ The pokopia-ports folder was not found in this repository."; exit 1; fi
+          echo "POK_DIR=$DIR" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install tools (7z, zip, unzip, python3-venv, aria2)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y p7zip-full zip unzip python3-venv python3-pip aria2
+          python3 -m pip install --disable-pip-version-check -q backports.zstd
+
+      - name: Download prepared inputs
+        uses: actions/download-artifact@v4
+        with:
+          name: pokopia-input
+          path: inputs/pokopia
+
+      - name: Check the dump link was given
+        shell: bash
+        run: |
+          if [ ! -f inputs/pokopia/input.json ]; then
+            echo "::error::inputs/pokopia/input.json is missing (the prepare job failed)"
+            exit 1
+          fi
+          if node -e "process.exit(require('./inputs/pokopia/input.json').skip ? 0 : 1)"; then
+            echo "⏭️  No game dump link given, skipping the build."
+            echo "SKIP_BUILD=1" >> "$GITHUB_ENV"
+          fi
+          cat inputs/pokopia/input.json
+
+      - name: Extract shaders from the dump
+        if: env.SKIP_BUILD != '1'
+        shell: bash
+        run: |
+          set -o pipefail
+          node "$POK_DIR/build_nsp.cjs" --stage shaders-extract --port pokopia \
+            --input inputs/pokopia --work work/pokopia --out out/pokopia 2>&1 | tee shaders-extract.log
+
+      - name: 📦 Upload extracted shaders
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pokopia-shaders-extract
+          path: work/pokopia/shaders/extract
+          compression-level: 0
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------- 3. build the shader pack (long)
+  shaders-build:
+    name: 🔧 Build shader pack (o2n_shbuild — long)
+    needs: shaders-extract
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 🔎 Locate the Pokopia pipeline scripts
+        shell: bash
+        run: |
+          DIR=""
+          for d in scripts/youtube-downloader/pokopia-ports pokopia-ports . scripts; do
+            if [ -f "$d/build_nsp.cjs" ]; then DIR="$d"; break; fi
+          done
+          if [ -z "$DIR" ]; then echo "❌ The pokopia-ports folder was not found in this repository."; exit 1; fi
+          echo "POK_DIR=$DIR" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install tools (7z, zip, unzip, python3-venv, aria2)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y p7zip-full zip unzip python3-venv python3-pip aria2
+          python3 -m pip install --disable-pip-version-check -q backports.zstd
+
+      - name: Download Ounce2NX source + toolkit
+        uses: actions/download-artifact@v4
+        with:
+          name: pokopia-source
+          path: inputs/pokopia
+
+      - name: Download extracted shaders
+        uses: actions/download-artifact@v4
+        with:
+          name: pokopia-shaders-extract
+          path: work/pokopia/shaders/extract
+
+      - name: Check the dump link was given
+        shell: bash
+        run: |
+          if [ ! -f inputs/pokopia/input.json ]; then
+            echo "::error::inputs/pokopia/input.json is missing (the prepare job failed)"
+            exit 1
+          fi
+          if node -e "process.exit(require('./inputs/pokopia/input.json').skip ? 0 : 1)"; then
+            echo "⏭️  No game dump link given, skipping the build."
+            echo "SKIP_BUILD=1" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build shader pack
+        if: env.SKIP_BUILD != '1'
+        shell: bash
+        run: |
+          set -o pipefail
+          node "$POK_DIR/build_nsp.cjs" --stage shaders-build --port pokopia \
+            --input inputs/pokopia --work work/pokopia --out out/pokopia 2>&1 | tee shaders-build.log
+
+      - name: 📦 Upload shader pack
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pokopia-shaders
+          path: work/pokopia/packs/shaders.pack
+          compression-level: 0
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------- 4. movie pack
+  movies:
+    name: 🎞️ Build movie pack (o2n_movies)
+    needs: prepare
+    continue-on-error: true
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 🔎 Locate the Pokopia pipeline scripts
+        shell: bash
+        run: |
+          DIR=""
+          for d in scripts/youtube-downloader/pokopia-ports pokopia-ports . scripts; do
+            if [ -f "$d/build_nsp.cjs" ]; then DIR="$d"; break; fi
+          done
+          if [ -z "$DIR" ]; then echo "❌ The pokopia-ports folder was not found in this repository."; exit 1; fi
+          echo "POK_DIR=$DIR" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install tools (7z, zip, unzip, python3-venv, aria2)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y p7zip-full zip unzip python3-venv python3-pip aria2
+          sudo apt-get install -y ffmpeg || true
+          python3 -m pip install --disable-pip-version-check -q backports.zstd
+
+      - name: Download prepared inputs
+        uses: actions/download-artifact@v4
+        with:
+          name: pokopia-input
+          path: inputs/pokopia
+
+      - name: Check the dump link was given
+        shell: bash
+        run: |
+          if [ ! -f inputs/pokopia/input.json ]; then
+            echo "::error::inputs/pokopia/input.json is missing (the prepare job failed)"
+            exit 1
+          fi
+          if node -e "process.exit(require('./inputs/pokopia/input.json').skip ? 0 : 1)"; then
+            echo "⏭️  No game dump link given, skipping the build."
+            echo "SKIP_BUILD=1" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build movie pack
+        if: env.SKIP_BUILD != '1'
+        shell: bash
+        run: |
+          set -o pipefail
+          node "$POK_DIR/build_nsp.cjs" --stage movies --port pokopia \
+            --input inputs/pokopia --work work/pokopia --out out/pokopia 2>&1 | tee movies.log
+
+      - name: 📦 Upload movie pack
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pokopia-movies
+          path: work/pokopia/packs/movies.pack
+          compression-level: 0
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------- 5. menu picture pack
+  pictures:
+    name: 🖼️ Build menu picture pack (o2n_pictures)
+    needs: prepare
+    continue-on-error: true
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 🔎 Locate the Pokopia pipeline scripts
+        shell: bash
+        run: |
+          DIR=""
+          for d in scripts/youtube-downloader/pokopia-ports pokopia-ports . scripts; do
+            if [ -f "$d/build_nsp.cjs" ]; then DIR="$d"; break; fi
+          done
+          if [ -z "$DIR" ]; then echo "❌ The pokopia-ports folder was not found in this repository."; exit 1; fi
+          echo "POK_DIR=$DIR" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install tools (7z, zip, unzip, python3-venv, aria2)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y p7zip-full zip unzip python3-venv python3-pip aria2
+          python3 -m pip install --disable-pip-version-check -q backports.zstd
+
+      - name: Download prepared inputs
+        uses: actions/download-artifact@v4
+        with:
+          name: pokopia-input
+          path: inputs/pokopia
+
+      - name: Check the dump link was given
+        shell: bash
+        run: |
+          if [ ! -f inputs/pokopia/input.json ]; then
+            echo "::error::inputs/pokopia/input.json is missing (the prepare job failed)"
+            exit 1
+          fi
+          if node -e "process.exit(require('./inputs/pokopia/input.json').skip ? 0 : 1)"; then
+            echo "⏭️  No game dump link given, skipping the build."
+            echo "SKIP_BUILD=1" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build menu picture pack
+        if: env.SKIP_BUILD != '1'
+        shell: bash
+        run: |
+          set -o pipefail
+          node "$POK_DIR/build_nsp.cjs" --stage pictures --port pokopia \
+            --input inputs/pokopia --work work/pokopia --out out/pokopia 2>&1 | tee pictures.log
+
+      - name: 📦 Upload menu picture pack
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pokopia-pictures
+          path: work/pokopia/packs/pictures.pack
+          compression-level: 0
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------- 6. pack the NSP (hacBrewPack)
+  pack:
+    name: 📦 Pack NSP (Ounce2NX pack-game)
+    needs: [shaders-build, movies, pictures]
+    if: always() && needs.shaders-build.result == 'success'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
 
@@ -111,34 +408,48 @@ jobs:
           for d in scripts/youtube-downloader/pokopia-ports pokopia-ports . scripts; do
             if [ -f "$d/build_nsp.cjs" ] && [ -f "$d/download_game.cjs" ]; then DIR="$d"; break; fi
           done
-          if [ -z "$DIR" ]; then
-            echo "❌ The pokopia-ports folder was not found in this repository."
-            exit 1
-          fi
+          if [ -z "$DIR" ]; then echo "❌ The pokopia-ports folder was not found in this repository."; exit 1; fi
           echo "POK_DIR=$DIR" >> "$GITHUB_ENV"
           echo "SHANK_DIR=$(dirname "$DIR")/shank-ports" >> "$GITHUB_ENV"
-          echo "📁 Using the Pokopia pipeline scripts from: $DIR"
 
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
-
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
-      - name: Install tools (7z, zip, unzip, python3-venv, zstd for NUP)
+      - name: Install tools (7z, zip, unzip, python3-venv, aria2, fonts)
         run: |
           sudo apt-get update
-          sudo apt-get install -y p7zip-full zip unzip python3-venv python3-pip aria2
+          sudo apt-get install -y p7zip-full zip unzip python3-venv python3-pip aria2 fonts-dejavu-core
           python3 -m pip install --disable-pip-version-check -q backports.zstd
-          python3 -c "from backports import zstd; print('backports.zstd OK')"
 
       - name: Download prepared inputs
         uses: actions/download-artifact@v4
         with:
           name: pokopia-input
           path: inputs/pokopia
+
+      - name: Download shader pack
+        uses: actions/download-artifact@v4
+        with:
+          name: pokopia-shaders
+          path: work/pokopia/packs
+
+      - name: Download movie pack (optional)
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: pokopia-movies
+          path: work/pokopia/packs
+
+      - name: Download menu picture pack (optional)
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: pokopia-pictures
+          path: work/pokopia/packs
 
       - name: Check the dump link was given
         shell: bash
@@ -176,25 +487,15 @@ jobs:
             exit 1
           fi
 
-      - name: Preflight (tools + inputs)
-        if: env.SKIP_BUILD != '1'
-        shell: bash
-        run: |
-          echo "POK_DIR=$POK_DIR"
-          find inputs/pokopia -maxdepth 3 -type d | head -40
-          test -f inputs/pokopia/ounce/scripts/pack-game.py
-          test -f inputs/pokopia/toolkit/build/o2n-game.nso
-          test -f inputs/pokopia/toolkit/build/Ounce2NX.nro
-          find inputs/pokopia/toolkit -name hacbrewpack -type f | grep -q . || { echo "::error::hacbrewpack missing in the toolkit"; exit 1; }
-          echo "node: $(node --version), python: $(python3 --version)"
-
-      - name: Build Pokemon Pokopia NSP
+      - name: Pack Pokemon Pokopia NSP
         if: env.SKIP_BUILD != '1'
         shell: bash
         run: |
           set -o pipefail
-          node "$POK_DIR/build_nsp.cjs" --port pokopia --input inputs/pokopia --keys prod.keys \
-            --work work/pokopia --out out/pokopia 2>&1 | tee build-pokopia.log
+          ls -la work/pokopia/packs || true
+          node "$POK_DIR/build_nsp.cjs" --stage pack --port pokopia \
+            --input inputs/pokopia --keys prod.keys \
+            --work work/pokopia --out out/pokopia 2>&1 | tee pack-pokopia.log
 
       - name: 📦 Upload Pokemon Pokopia NSP
         if: always()
@@ -205,10 +506,10 @@ jobs:
           compression-level: 0
           if-no-files-found: warn
 
-  # ---------------------------------------------------------------- 3. publish like sync_games
+  # ---------------------------------------------------------------- 7. publish like sync_games
   publish:
     name: ☁️ Direct host + site (IGN data)
-    needs: build
+    needs: pack
     runs-on: ubuntu-latest
     timeout-minutes: 240
     env:
