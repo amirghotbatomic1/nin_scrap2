@@ -27,6 +27,7 @@
 #   ./run_on_server.sh --help
 #
 set -euo pipefail
+trap 'rc=$?; if [ $rc -ne 0 ]; then echo "❌ Script stopped (exit $rc)"; fi' EXIT
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
@@ -235,9 +236,26 @@ install_devkitpro() {
         return 1
     fi
     command -v wget >/dev/null 2>&1 || apt_install wget ca-certificates
-    wget -q https://apt.devkitpro.org/install-devkitpro-pacman -O /tmp/install-devkitpro-pacman
-    DEBIAN_FRONTEND=noninteractive $SUDO bash /tmp/install-devkitpro-pacman
-    $SUDO dkp-pacman -Sy --noconfirm --needed devkitA64 libnx deko3d uam switch-glm switch-tools
+    # Add the devkitPro apt repository ourselves (the upstream installer is not
+    # non-interactive: its apt-get calls have no -y and can hang on a prompt).
+    if [ ! -f /etc/apt/sources.list.d/devkitpro.list ]; then
+        $SUDO mkdir -p /usr/share/keyring
+        if [ ! -f /usr/share/keyring/devkitpro-pub.gpg ]; then
+            $SUDO wget -q -U "dkp apt" -O /usr/share/keyring/devkitpro-pub.gpg \
+                https://apt.devkitpro.org/devkitpro-pub.gpg
+        fi
+        echo 'deb [signed-by=/usr/share/keyring/devkitpro-pub.gpg] https://apt.devkitpro.org stable main' \
+            | $SUDO tee /etc/apt/sources.list.d/devkitpro.list >/dev/null
+    fi
+    DEBIAN_FRONTEND=noninteractive $SUDO apt-get update -y
+    DEBIAN_FRONTEND=noninteractive $SUDO apt-get install -y devkitpro-pacman
+    # pacman needs /etc/mtab in some containers (cocoonbox, docker).
+    [ -e /etc/mtab ] || $SUDO ln -s /proc/mounts /etc/mtab 2>/dev/null || true
+    local dkp_pacman=""
+    dkp_pacman="$(command -v dkp-pacman 2>/dev/null || true)"
+    [ -n "$dkp_pacman" ] || dkp_pacman="/opt/devkitpro/pacman/bin/dkp-pacman"
+    [ -x "$dkp_pacman" ] || { echo "❌ dkp-pacman was not found after the install."; return 1; }
+    $SUDO "$dkp_pacman" -Sy --noconfirm --needed devkitA64 libnx deko3d uam switch-glm switch-tools
 }
 
 # .NET 10 SDK (the shader translator is built with it) into $WORK_ROOT/tools/dotnet.
