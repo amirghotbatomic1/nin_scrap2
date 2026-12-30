@@ -1,0 +1,34 @@
+{
+  "oot": {
+    "title": "The Legend of Zelda: Ocarina of Time",
+    "folder": "oot-test",
+    "profileFolder": "oot-test",
+    "profileName": "Zelda Ocarina of Time (Teste)",
+    "version": "prueba130",
+    "portRepo": "sthifen/Oot-GonDog",
+    "releaseTag": "prueba130",
+    "portUrl": "https://github.com/sthifen/Oot-GonDog/archive/refs/tags/prueba130.tar.gz",
+    "portSource": "https://github.com/sthifen/Oot-GonDog",
+    "engineRepo": "traumzip/Ounce2NX",
+    "gameUpdate": "131072",
+    "nspTitleId": "01003B3F305EA000",
+    "astcencUrl": "https://github.com/ARM-software/astc-encoder/releases/download/5.7.1/astcenc-5.7.1-linux-x64.zip",
+    "downloadUrl": "",
+    "downloadUrls": [],
+    "platformDefault": "Homebrew",
+    "format": "ZIP",
+    "requiredFirmware": "Atmosphère + Homebrew Menu (فریمور Switch 1 نسخه 23.5.0 یا بالاتر)؛ بازی به اورکلاک CPU/GPU نیاز دارد",
+    "ignSlug": "the-legend-of-zelda-ocarina-of-time",
+    "steamQuery": "",
+    "developer": "Nintendo EPD",
+    "publisherDefault": "Nintendo",
+    "releaseDate": "1998-11-21",
+    "genres": [
+      "Action",
+      "Adventure"
+    ],
+    "description": "The Legend of Zelda: Ocarina of Time (Switch 2, update 131072) running natively on a Switch 1 through sthifen/Oot-GonDog, a fork of Ounce2NX with its own Zelda profile. This release is an SD-card package built from the user's own dump: the runtime and settings app (Ounce2NX.nro), the Zelda title NSP, the game code, the prepared RomFS image (romfs.o2n-image, about 18 GiB), the shader pack translated and compiled for the Switch 1 GPU, the shader prekey table, the optional movie pack, game.ini and the GonDog updater app. Copy the `switch/` folder to the root of the SD card, install the NSP with DBI/Goldleaf/Tinfoil on Atmosphère with sigpatches, and start the game from the home screen. The profile is experimental: quality is switched in game with + and − at the same time; the game needs overclocking and firmware 23.5.0 or newer. A dump alone cannot make the shader fix pack (shaders the game builds at run time come from console dumps); the game still runs with the built pack.",
+    "brand": "ninten2.ir",
+    "iconUrl": "https://archive.org/download/comparison_tloz_oot/The-Legend-of-Zelda-Ocarina-of-Time-Nintendo-64-Box-Art-a-US.jpg"
+  }
+}
