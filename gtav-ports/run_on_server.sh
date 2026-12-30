@@ -38,6 +38,8 @@ DO_PREPARE=1
 DO_BUILD=1
 DO_PUBLISH=1
 INSTALL_DEPS=1
+DO_CLEAN=1
+CLEAN_DOCKER=0
 
 usage() {
     cat <<'EOF'
@@ -57,6 +59,8 @@ Options:
   --skip-build            Skip the Docker build step (use the existing out/gtav).
   --skip-publish          Skip the upload + site step.
   --no-install            Do not install missing packages (only check them).
+  --no-clean              Do not free disk space before the run (skip the /tmp cleanup).
+  --clean-docker          Also remove all unused Docker images, containers, build cache and volumes.
   -h, --help              Show this help.
 
 Publish settings (export them, or put them in gtav.env next to this script; exports win):
@@ -117,6 +121,8 @@ while [ $# -gt 0 ]; do
         --skip-build) DO_BUILD=0; shift ;;
         --skip-publish) DO_PUBLISH=0; shift ;;
         --no-install) INSTALL_DEPS=0; shift ;;
+        --no-clean) DO_CLEAN=0; shift ;;
+        --clean-docker) CLEAN_DOCKER=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "❌ Unknown option: $1"; usage; exit 1 ;;
     esac
@@ -224,6 +230,59 @@ prepare_docker() {
     fi
     echo "❌ Cannot use Docker. Add your user to the docker group (sudo usermod -aG docker \"$USER\"), log in again, and rerun."
     exit 1
+}
+
+disk_free_gb() {
+    df -Pk "$WORK_ROOT" 2>/dev/null | awk 'NR==2 { printf "%.1f", $4/1048576 }'
+}
+
+# Free disk space before the run: /tmp (old files), apt cache, journal, pip cache.
+free_space() {
+    if [ "$DO_CLEAN" != 1 ]; then
+        echo "ℹ️  Disk cleanup skipped (--no-clean)."
+        return 0
+    fi
+    local before after
+    before="$(disk_free_gb)"
+    echo
+    echo "▶ Freeing disk space"
+
+    if [ -d /tmp ]; then
+        echo "    🧹 /tmp: files older than 1 hour (system sockets and private dirs are kept)"
+        find /tmp -mindepth 1 -maxdepth 1 \
+            ! -name 'systemd-private-*' ! -name 'snap-private-tmp' \
+            ! -name '.X11-unix' ! -name '.ICE-unix' ! -name '.XIM-unix' ! -name '.font-unix' \
+            ! -name '.s.PGSQL.*' ! -name 'ssh-*' \
+            -mmin +60 -exec $SUDO rm -rf {} + 2>/dev/null || true
+    fi
+    if command -v apt-get >/dev/null 2>&1; then
+        echo "    🧹 apt package cache"
+        $SUDO apt-get clean >/dev/null 2>&1 || true
+    fi
+    if command -v journalctl >/dev/null 2>&1; then
+        echo "    🧹 systemd journal (keeps the last 200 MB)"
+        $SUDO journalctl --vacuum-size=200M >/dev/null 2>&1 || true
+    fi
+    rm -rf "$HOME/.cache/pip" 2>/dev/null || true
+
+    after="$(disk_free_gb)"
+    echo "    💾 Free disk: ${before:-(?)} GB -> ${after:-(?)} GB"
+}
+
+# Optional: remove all unused Docker data (about 5 to 20 GB after old builds).
+clean_docker() {
+    if [ "$CLEAN_DOCKER" != 1 ] || [ "$DO_CLEAN" != 1 ]; then
+        return 0
+    fi
+    if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
+        return 0
+    fi
+    local before after
+    before="$(disk_free_gb)"
+    echo "    🧹 Docker: unused containers, images, build cache and volumes"
+    docker system prune -af --volumes >/dev/null 2>&1 || true
+    after="$(disk_free_gb)"
+    echo "    💾 Free disk after Docker cleanup: ${before:-(?)} GB -> ${after:-(?)} GB"
 }
 
 check_resources() {
@@ -350,10 +409,12 @@ check_network() {
 mkdir -p "$WORK_ROOT"
 
 validate_settings
+free_space
 install_deps
 if [ "$DO_BUILD" = 1 ]; then
     prepare_docker
 fi
+clean_docker
 check_resources
 check_network
 echo
