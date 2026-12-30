@@ -196,7 +196,7 @@ install_deps() {
         command -v zip >/dev/null 2>&1 || need+=(zip)
         command -v unzip >/dev/null 2>&1 || need+=(unzip)
         command -v python3 >/dev/null 2>&1 || need+=(python3)
-        python3 -c 'import venv' >/dev/null 2>&1 || need+=(python3-venv)
+        python3 -c 'import venv, ensurepip' >/dev/null 2>&1 || need+=(python3-venv)
         python3 -m pip --version >/dev/null 2>&1 || need+=(python3-pip)
         if [ ${#need[@]} -gt 0 ]; then
             apt_install "${need[@]}" || echo "⚠️  Some tools could not be installed: ${need[*]}"

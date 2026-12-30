@@ -250,7 +250,50 @@ async function run_() {
         throw new Error(`The profile games/${cfg.folder}/profile.ini is missing in the Ounce2NX source.`);
     }
 
-    // ---------------------------------------------------------------- 2. dump
+    // ---------------------------------------------------------------- 2. extractor Python
+    // Created before the dump step: the NUP extractor (and the movie/picture tools) need zstd.
+    const venv = path.join(repoDir, 'external', 'shader-venv');
+    let vpy = path.join(venv, 'bin', 'python3');
+    const pyOk = (py, code) => spawnSync(py, ['-c', code], { cwd: repoDir, stdio: 'ignore' }).status === 0;
+    const pyPip = (py, pkgs) => {
+        const base = ['-m', 'pip', 'install', '--disable-pip-version-check', '-q'];
+        for (const extra of [[], ['--break-system-packages'], ['--user', '--break-system-packages'], ['--user']]) {
+            if (run(py, [...base, ...extra, ...pkgs], { cwd: repoDir }) === 0) return true;
+        }
+        return false;
+    };
+    if (!fs.existsSync(vpy)) {
+        console.log('    🐍 Making the shader extractor Python (external/shader-venv)...');
+        const st = run('python3', ['-m', 'venv', venv], { cwd: repoDir });
+        if (st !== 0 || !fs.existsSync(vpy)) {
+            console.log('    ⚠️  python3 -m venv is not available (install python3-venv); using the system python3 instead.');
+            rmrf(venv);
+            vpy = 'python3';
+        }
+    }
+    if (vpy !== 'python3' && run(vpy, ['-c', 'import lz4, backports.zstd'], { cwd: repoDir }) !== 0) {
+        console.log('    🐍 Installing the shader extractor Python packages...');
+        if (!pyPip(vpy, ['-r', 'tools/shaders/requirements.txt'])) {
+            throw new Error('pip install of tools/shaders/requirements.txt failed.');
+        }
+        if (!pyPip(vpy, ['backports.zstd', 'Pillow'])) {
+            throw new Error('pip install of backports.zstd/Pillow failed.');
+        }
+    }
+    if (vpy === 'python3' && !pyOk('python3', 'import lz4, backports.zstd, PIL')) {
+        console.log('    🐍 Installing the needed Python packages on the system python3 (--user)...');
+        if (!pyPip('python3', ['-r', 'tools/shaders/requirements.txt'])) {
+            throw new Error('pip install of tools/shaders/requirements.txt failed.');
+        }
+        if (!pyPip('python3', ['backports.zstd', 'Pillow'])) {
+            throw new Error('pip install of backports.zstd/Pillow failed.');
+        }
+    }
+    if (!pyOk(vpy, 'from backports import zstd')) {
+        throw new Error('Python still has no zstd module: install backports.zstd (Python 3.10-3.13) or use Python 3.14.');
+    }
+
+    // ---------------------------------------------------------------- 3. dump
     let dumpDir;
     if (input.nup) {
         const nupPath = path.resolve(inputDir, input.nup);
@@ -258,7 +301,7 @@ async function run_() {
         dumpDir = path.join(workDir, 'dump');
         rmrf(dumpDir);
         console.log(`    📦 Extracting the NUP (update ${updateVersion})...`);
-        const st = run('python3', ['-I', 'tools/host/o2n_nup.py', 'extract', nupPath, dumpDir, '--version', updateVersion], {
+        const st = run(vpy, ['-I', 'tools/host/o2n_nup.py', 'extract', nupPath, dumpDir, '--version', updateVersion], {
             cwd: repoDir,
         });
         if (st !== 0) throw new Error(`o2n_nup.py failed (exit ${st})`);
@@ -280,24 +323,6 @@ async function run_() {
     const dlcDir = path.join(dumpDir, 'dlc');
     const hasDlc = fs.existsSync(dlcDir);
     console.log(`    ✅ Dump ready: ${path.relative(workDir, dumpDir)}${hasDlc ? ' (with DLC)' : ''}`);
-
-    // ---------------------------------------------------------------- 3. extractor Python
-    const venv = path.join(repoDir, 'external', 'shader-venv');
-    const vpy = path.join(venv, 'bin', 'python3');
-    if (!fs.existsSync(vpy)) {
-        console.log('    🐍 Making the shader extractor Python (external/shader-venv)...');
-        let st = run('python3', ['-m', 'venv', venv], { cwd: repoDir });
-        if (st !== 0) throw new Error('python3 -m venv failed (install python3-venv).');
-        st = run(vpy, ['-m', 'pip', 'install', '--disable-pip-version-check', '-q', '-r', 'tools/shaders/requirements.txt'], {
-            cwd: repoDir,
-        });
-        if (st !== 0) throw new Error('pip install of tools/shaders/requirements.txt failed.');
-        // NUP extraction and the movie/picture tools need zstd on Python < 3.14.
-        st = run(vpy, ['-m', 'pip', 'install', '--disable-pip-version-check', '-q', 'backports.zstd', 'Pillow'], {
-            cwd: repoDir,
-        });
-        if (st !== 0) throw new Error('pip install of backports.zstd/Pillow failed.');
-    }
 
     // ---------------------------------------------------------------- 4. shader pack
     const packsDir = ensureDir(path.join(workDir, 'packs'));
