@@ -23,7 +23,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { execSync } = require('child_process');
+const { execSync, spawnSync } = require('child_process');
 
 const {
     parseArgs,
@@ -126,7 +126,7 @@ async function resolveDownload(url, dir, nameHintFallback) {
     } catch {
         /* ignore */
     }
-    if (!nameHint || !/\.(zip|rar|7z|tar|tgz|gz|bin)$/i.test(nameHint)) {
+    if (!nameHint || !/\.(zip|rar|7z|tar|tgz|gz|bin|nup)$/i.test(nameHint)) {
         nameHint = nameHintFallback || 'download.bin';
     }
     const target = path.join(dir, sanitizeFilename(nameHint));
@@ -165,6 +165,71 @@ function validateDownload(filePath, label) {
         );
     }
     return stat;
+}
+
+/**
+ * Final URL after redirects (null when the URL does not exist). Uses a 1-byte range request
+ * with curl -f, so a 404 stops the split archive loop.
+ */
+function resolveFinalUrl(url) {
+    const r = spawnSync(
+        'curl',
+        ['-fsSL', '-o', '/dev/null', '-w', '%{url_effective}', '-r', '0-0', '--max-time', '60', url],
+        { encoding: 'utf8' }
+    );
+    const out = (r.stdout || '').trim();
+    return r.status === 0 && /^https?:\/\//i.test(out) ? out : null;
+}
+
+/**
+ * A split RAR dump (dump.part01.rar, dump.part02.rar, ...): download the other parts of the set
+ * from the same URL pattern, stopping at the first part that does not exist.
+ * The pattern is taken from the final (redirected) URL: ninten2.ir /downloads/file/<id>/... links
+ * always redirect to part01, while the direct host keeps part01, part02, ... side by side.
+ */
+async function downloadRarParts(firstPath, url) {
+    const base = path.basename(firstPath);
+    const m = base.match(/^(.*)\.part(\d+)\.rar$/i);
+    if (!m || !url) return [firstPath];
+    const firstFinal = resolveFinalUrl(url) || url;
+    let parsed;
+    try {
+        parsed = new URL(firstFinal);
+    } catch {
+        return [firstPath];
+    }
+    const width = m[2].length;
+    const idx = parsed.pathname.toLowerCase().lastIndexOf(`.part${m[2]}.rar`);
+    if (idx < 0) return [firstPath];
+    const stem = path.basename(parsed.pathname).slice(0, path.basename(parsed.pathname).toLowerCase().lastIndexOf(`.part${m[2]}.rar`)) || m[1];
+    const dir = path.dirname(firstPath);
+    const parts = [firstPath];
+    for (let n = 2; n <= 999; n++) {
+        const partTag = `part${String(n).padStart(width, '0')}.rar`;
+        const partFile = path.join(dir, `${stem}.${partTag}`);
+        const partUrl = new URL(parsed.toString());
+        partUrl.pathname = parsed.pathname.slice(0, idx) + `.${partTag}`;
+        try {
+            const finalUrl = resolveFinalUrl(partUrl.toString());
+            if (!finalUrl) throw new Error('HTTP 404 (no such part)');
+            if (finalUrl === firstFinal) throw new Error('the server redirects every part to part01');
+            console.log(`    📥 Split RAR: downloading part ${n} (${path.basename(partFile)})...`);
+            await downloadFast(finalUrl, partFile, {
+                onProgress: (p) => console.log(`    ⏳ part ${n}: ${p.percent}% (${formatBytes(p.downloaded)})`),
+            });
+            validateDownload(partFile, `Game dump part ${n}`);
+            parts.push(partFile);
+        } catch (e) {
+            try {
+                if (fs.existsSync(partFile)) fs.unlinkSync(partFile);
+            } catch {
+                /* ignore */
+            }
+            console.log(`    ℹ️  No RAR part ${n} (${String(e.message).split('\n')[0]}); the set has ${parts.length} part(s).`);
+            break;
+        }
+    }
+    return parts;
 }
 
 function isArchive(filePath) {
@@ -351,6 +416,11 @@ async function run() {
     });
     if (!gamePrepared.downloaded) throw new Error('No game dump link was given (set game_url or pass --url / --file).');
 
+    // A split RAR dump link (…part01.rar) comes with its sibling parts from the same place.
+    const rarParts = gamePrepared.local
+        ? [gamePrepared.downloaded]
+        : await downloadRarParts(gamePrepared.downloaded, gamePrepared.url || gameUrl || '');
+
     let gameSearchRoot = gamePrepared.downloaded;
     let extracted = false;
     let nupFile = null;
@@ -364,6 +434,15 @@ async function run() {
                 deleteArchive: !gamePrepared.local,
             });
             extracted = true;
+            if (!gamePrepared.local) {
+                for (const part of rarParts) {
+                    try {
+                        if (fs.existsSync(part)) fs.unlinkSync(part);
+                    } catch {
+                        /* ignore */
+                    }
+                }
+            }
         }
     }
 
