@@ -3,7 +3,7 @@
 # One-shot GTA V (gtav-nx) Switch port pipeline for an Ubuntu server.
 # Does everything the GitHub workflow does:
 #   1. installs the needed tools (aria2, 7z, unrar, zip/unzip, Node.js 20, Docker)
-#   2. downloads the gtav-nx source, the Xbox 360 discs (archive.org) and Title Update 27
+#   2. downloads the gtav-nx source, your US/NTSC Xbox 360 discs and Title Update 27
 #   3. builds the SD package with Docker (about 50 GB free disk, 16 GB RAM, 1 to 3 hours)
 #   4. publishes the package: protected archive parts (2 GB each), upload and the site page
 #
@@ -46,7 +46,7 @@ usage() {
 GTA V Switch port (gtav-nx) — one-shot script for Ubuntu.
 
 Options:
-  --url <link>            Game files link (default: the archive.org link in ports.json).
+  --url <link>            Game files link(s) (space/comma/newline separated; one per disc).
                           Give "" to skip the game files.
   --file <path>           Local folder / archive with the game files (instead of --url).
   --site-url <url>        Existing site page whose download links should be replaced.
@@ -318,7 +318,7 @@ validate_settings() {
     echo "    JOBS              = $JOBS"
     echo "    FORCE_REUPLOAD    = $FORCE_REUPLOAD"
     echo "    WORK_ROOT         = $WORK_ROOT"
-    echo "    GAME_URL          = ${GAME_URL:-(default from ports.json)}"
+    echo "    GAME_URL          = ${GAME_URL:-(not set; a US/NTSC copy is required)}"
     echo "    GAME_FILE         = ${GAME_FILE:-(not set)}"
     echo "    SITE_PAGE_URL     = ${SITE_PAGE_URL:-(not set)}"
 
@@ -350,8 +350,16 @@ validate_settings() {
     if [ -n "$GAME_FILE" ] && [ ! -e "$GAME_FILE" ]; then
         errors+=("GAME_FILE does not exist: $GAME_FILE")
     fi
-    if [ -n "$GAME_URL" ] && ! [[ "$GAME_URL" =~ ^https?://[^[:space:]]+$ ]]; then
-        errors+=("GAME_URL is not a valid http(s) URL: $GAME_URL")
+    if [ "$DO_PREPARE" = 1 ] && [ -z "$GAME_URL" ] && [ -z "$GAME_FILE" ]; then
+        errors+=("A US/NTSC retail copy of GTA V for Xbox 360 is required: give --url \"<link>\" or --file <folder/archive> (or export GAME_URL / GAME_FILE). The JPN edition does not match Title Update 27 and cannot be used.")
+    fi
+    if [ -n "$GAME_URL" ]; then
+        for _u in $(printf '%s' "$GAME_URL" | tr ',;' ' '); do
+            [ -z "$_u" ] && continue
+            if ! [[ "$_u" =~ ^https?://[^[:space:]]+$ ]]; then
+                errors+=("GAME_URL contains an invalid http(s) URL: $_u")
+            fi
+        done
     fi
     if [ -n "$GAME_URL" ] && [ -n "$GAME_FILE" ]; then
         warnings+=("GAME_URL and GAME_FILE are both set: GAME_FILE is used")

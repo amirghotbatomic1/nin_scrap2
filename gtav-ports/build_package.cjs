@@ -137,9 +137,18 @@ function run() {
         } catch (e) {
             status = 1;
             const logsDir = path.join(sdOut, 'logs');
+            let editionMismatch = false;
             for (const step of ['unpack', 'tools', 'codegen', 'shaders', 'nro', 'cache', 'pack']) {
                 const tail = logTail(path.join(logsDir, `${step}.log`));
                 if (tail) console.error(`\n----- ${step}.log (tail) -----\n${tail}`);
+                if (tail && /is not the patch for this default\.xex|not the patch for this default/i.test(tail)) editionMismatch = true;
+            }
+            if (editionMismatch) {
+                throw new Error(
+                    `The gtav-nx Docker build failed: the game's default.xex does not match the Title Update 27 default.xexp. ` +
+                        `Use a US/NTSC retail copy of GTA V for Xbox 360 (the JPN edition does not match). ` +
+                        `See the unpack.log above.`
+                );
             }
             throw new Error(`The gtav-nx Docker build failed (exit ${e.status ?? status}). See the step logs above.`);
         }

@@ -8,10 +8,8 @@
     "portUrl": "https://github.com/LoLrD/gtav-nx/archive/refs/tags/v0.4.0.tar.gz",
     "portSource": "https://github.com/LoLrD/gtav-nx",
     "dockerImage": "gtav-nx-build",
-    "downloadUrl": "https://archive.org/download/grand-theft-auto-v-jpn-xbox-360-hr/Grand_Theft_Auto_V_JPN_XBOX360-HR.rar",
-    "downloadUrls": [
-      "https://archive.org/download/grand-theft-auto-v-jpn-xbox-360-hr/Grand_Theft_Auto_V_JPN_XBOX360-HR.rar"
-    ],
+    "downloadUrl": "",
+    "downloadUrls": [],
     "downloadSource": "https://archive.org/details/grand-theft-auto-v-jpn-xbox-360-hr",
     "titleUpdateUrl": "https://archive.org/download/all-grand-theft-auto-v-xbox360-dlcs-tu27/Grand%20Theft%20Auto%20V%20-%20All%20DLC%C2%B4s%20%2B%20TU27/content/0000000000000000/545408A7/000B0000/tu00000009_00000000",
     "titleUpdateSource": "https://archive.org/details/all-grand-theft-auto-v-xbox360-dlcs-tu27",

@@ -341,6 +341,7 @@ async function run() {
 
     // Game link: --url "" (cleared workflow input) or --skip leaves the game out.
     // No --url at all -> the default link of ports.json (empty: the user's own discs).
+    // Multiple links can be given separated by spaces, commas or newlines (one per disc).
     const urlArgProvided = Object.prototype.hasOwnProperty.call(params, 'url');
     let gameUrl = typeof params.url === 'string' ? params.url.trim() : urlArgProvided ? '' : null;
     if (!urlArgProvided && !params.file && !params.skip) gameUrl = cfg.downloadUrl || null;
@@ -381,25 +382,73 @@ async function run() {
     console.log(`    ✅ gtav-nx source ready: ${path.relative(outDir, portDir)}`);
 
     // ---------------------------------------------------------------- 2. game files (Xbox 360 discs + TU27)
-    const gamePrepared = await prepareDownload({
-        explicitUrl: gameUrl && params.url !== undefined ? gameUrl : null,
-        localFile: params.file,
-        defaultUrls: cfg.downloadUrls || [cfg.downloadUrl].filter(Boolean),
-        outSubdir: path.join(outDir, 'game-download'),
-        nameHintFallback: 'gtav-xbox360-dump.zip',
-        label: 'Game files',
-        skipWhenEmpty: false,
-    });
-    if (!gamePrepared.downloaded) throw new Error('No game files link was given (set game_url or pass --url / --file).');
+    // Multiple URLs (space/comma/newline separated) are supported: one per disc. Each archive is
+    // downloaded into game-download/ and extracted into its own subdir; findGameFiles then merges them.
+    const gameUrls = (gameUrl || '').split(/[\s,;]+/).map((s) => s.trim()).filter(Boolean);
+    const gameDownloadDir = ensureDir(path.join(outDir, 'game-download'));
 
-    let gameSearchRoot = gamePrepared.downloaded;
+    let gamePrepared = null;
+    let gameSearchRoot = null;
     let extracted = false;
-    if (fs.statSync(gamePrepared.downloaded).isFile() && isArchive(gamePrepared.downloaded)) {
-        gameSearchRoot = await extractIfArchive(gamePrepared.downloaded, path.join(outDir, 'game'), {
-            flatten: false,
-            deleteArchive: !gamePrepared.local,
+
+    if (params.file) {
+        gamePrepared = await prepareDownload({
+            explicitUrl: null,
+            localFile: params.file,
+            defaultUrls: [],
+            outSubdir: gameDownloadDir,
+            nameHintFallback: 'gtav-xbox360-dump.zip',
+            label: 'Game files',
+            skipWhenEmpty: false,
         });
-        extracted = true;
+        if (!gamePrepared.downloaded) throw new Error('No game files link was given (set game_url or pass --url / --file).');
+        gameSearchRoot = gamePrepared.downloaded;
+        if (fs.statSync(gamePrepared.downloaded).isFile() && isArchive(gamePrepared.downloaded)) {
+            gameSearchRoot = await extractIfArchive(gamePrepared.downloaded, path.join(outDir, 'game'), {
+                flatten: false,
+                deleteArchive: !gamePrepared.local,
+            });
+            extracted = true;
+        }
+    } else if (gameUrls.length > 1) {
+        console.log(`    🔗 ${gameUrls.length} game file links given (one per disc)`);
+        const downloadedFiles = [];
+        for (let i = 0; i < gameUrls.length; i++) {
+            const url = gameUrls[i];
+            console.log(`    🔗 Game file ${i + 1}/${gameUrls.length}: ${url}`);
+            const file = await resolveDownload(url, gameDownloadDir, `gtav-disc-${i + 1}.bin`);
+            validateDownload(file, `Game file ${i + 1}`);
+            downloadedFiles.push(file);
+        }
+        gameSearchRoot = gameDownloadDir;
+        for (let i = 0; i < downloadedFiles.length; i++) {
+            const file = downloadedFiles[i];
+            if (fs.statSync(file).isFile() && isArchive(file)) {
+                const destDir = path.join(gameDownloadDir, `extracted-${i}`);
+                await extractIfArchive(file, destDir, { flatten: false, deleteArchive: true });
+                extracted = true;
+            }
+        }
+        gamePrepared = { downloaded: gameDownloadDir, local: false, url: gameUrls[0] };
+    } else {
+        gamePrepared = await prepareDownload({
+            explicitUrl: gameUrl && params.url !== undefined ? gameUrl : null,
+            localFile: null,
+            defaultUrls: cfg.downloadUrls || [cfg.downloadUrl].filter(Boolean),
+            outSubdir: gameDownloadDir,
+            nameHintFallback: 'gtav-xbox360-dump.zip',
+            label: 'Game files',
+            skipWhenEmpty: false,
+        });
+        if (!gamePrepared.downloaded) throw new Error('No game files link was given (set game_url or pass --url / --file).');
+        gameSearchRoot = gamePrepared.downloaded;
+        if (fs.statSync(gamePrepared.downloaded).isFile() && isArchive(gamePrepared.downloaded)) {
+            gameSearchRoot = await extractIfArchive(gamePrepared.downloaded, path.join(outDir, 'game'), {
+                flatten: false,
+                deleteArchive: !gamePrepared.local,
+            });
+            extracted = true;
+        }
     }
 
     let found = findGameFiles(gameSearchRoot);
@@ -415,7 +464,7 @@ async function run() {
     }
     if (!found) {
         throw new Error(
-            `No GTA V Xbox 360 game files were found in ${path.basename(gamePrepared.downloaded)}: put the two .iso disc images ` +
+            `No GTA V Xbox 360 game files were found (searched ${path.basename(gameSearchRoot)}): put the two .iso disc images ` +
                 'and the Title Update 27 package in one folder, or the unpacked folders game, update and user.'
         );
     }

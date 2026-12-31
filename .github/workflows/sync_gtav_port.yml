@@ -18,9 +18,9 @@ on:
   workflow_dispatch:
     inputs:
       game_url:
-        description: 'GTA V — Xbox 360 discs link. WARNING: the default JPN copy does NOT match the TU27 (XEX/XEXP mismatch). You must provide a US/NTSC retail copy whose XEX signature is the port edition. TU27 comes from archive.org. Clear to skip.'
+        description: 'GTA V — Xbox 360 discs link(s) (REQUIRED: a US/NTSC retail copy. One link, or several separated by spaces/commas/newlines, one per disc. The JPN edition does NOT match TU27 and will fail. TU27 comes from archive.org. Clear to skip the build.)'
         required: false
-        default: 'https://archive.org/download/grand-theft-auto-v-jpn-xbox-360-hr/Grand_Theft_Auto_V_JPN_XBOX360-HR.rar'
+        default: ''
         type: string
       site_url:
         description: 'Existing page on the site to replace its download links (optional, e.g. https://ninten2.ir/downloads/grand-theft-auto-v)'
