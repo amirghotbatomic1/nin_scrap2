@@ -2,10 +2,10 @@
   "gtav": {
     "title": "Grand Theft Auto V",
     "folder": "gtav-nx",
-    "version": "0.3.0",
+    "version": "0.4.0",
     "portRepo": "LoLrD/gtav-nx",
-    "releaseTag": "v0.3.0",
-    "portUrl": "https://github.com/LoLrD/gtav-nx/archive/refs/tags/v0.3.0.tar.gz",
+    "releaseTag": "v0.4.0",
+    "portUrl": "https://github.com/LoLrD/gtav-nx/archive/refs/tags/v0.4.0.tar.gz",
     "portSource": "https://github.com/LoLrD/gtav-nx",
     "dockerImage": "gtav-nx-build",
     "downloadUrl": "https://archive.org/download/grand-theft-auto-v-jpn-xbox-360-hr/Grand_Theft_Auto_V_JPN_XBOX360-HR.rar",
@@ -29,7 +29,7 @@
       "Adventure",
       "Open World"
     ],
-    "description": "Grand Theft Auto V (Xbox 360, Title Update 27) statically recompiled to ARM64 with ReXGlue for the original Nintendo Switch (native homebrew, no emulator). This release is an SD-card package (v0.3.0) built from the user's own Xbox 360 discs and Title Update 27: extract `switch/gtav-nx/` to the root of the SD card, then start `gtav-nx.nro` from the Homebrew Menu on Atmosphère (hold R while starting a game, not from the album). The package holds the NRO, the shader cache and the packed game data. The online tabs are hidden. The port is still in development.",
+    "description": "Grand Theft Auto V (Xbox 360, Title Update 27) statically recompiled to ARM64 with ReXGlue for the original Nintendo Switch (native homebrew, no emulator). This release is an SD-card package (v0.4.0) built from the user's own Xbox 360 discs and Title Update 27: extract `switch/gtav-nx/` to the root of the SD card, then start `gtav-nx.nro` from the Homebrew Menu on Atmosphère (hold R while starting a game, not from the album). The package holds the NRO, the shader cache and the packed game data. The online tabs are hidden. The port is still in development.",
     "brand": "ninten2.ir",
     "coverImage": "https://upload.wikimedia.org/wikipedia/en/a/a5/Grand_Theft_Auto_V.png"
   }
