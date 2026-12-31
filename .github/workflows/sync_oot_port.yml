@@ -1,0 +1,313 @@
+name: 🎮 Zelda Ocarina of Time Switch Port (Oot-GonDog / Ounce2NX, SD package + direct host + site)
+
+# Builds the native Switch port of The Legend of Zelda: Ocarina of Time (Switch 2, update 131072)
+# with sthifen/Oot-GonDog (a fork of Ounce2NX with its own Zelda profile games/oot-test) from the
+# user's own dump, like the The Last of Us / GTA V / Donkey Kong Bananza pipelines, and publishes
+# it the same way sync_games does:
+#   1. prepare (ubuntu): downloads the Oot-GonDog source (tag in ports.json) and the user's own
+#      Switch 2 dump (updates/131072/exefs + romfs, or exefs + romfs side by side, or a .nup)
+#   2. build (ubuntu-22.04): installs devkitPro + .NET 10 SDK + shader/RomFS tools, builds the
+#      runtime and settings app (scripts/bootstrap.sh), the shader tools and hacBrewPack, the
+#      shader pack (o2n_shextract + o2n_shbuild --profile games/oot-test + shaders.prekey), the
+#      RomFS image (o2n_romfs_prep.py all: textures, models, heap, rstb, image; ~18 GiB), the
+#      optional movie pack, game.ini and the title NSP (pack-game.py with prod.keys), then zips
+#      the SD-card tree into a stored ZIP
+#   3. publish (ubuntu): IGN metadata + screenshots + trailer, password-protected 2 GB archive
+#      parts on the direct host (Homebrew/The_Legend_of_Zelda_Ocarina_of_Time/Base_Game/), and
+#      the game page
+#
+# Secrets: SITE_URL, SYNC_API_TOKEN, HOST_UPLOAD_URL, HOST_UPLOAD_TOKEN, ZIP_PASSWORD
+#          (+ PROD_KEYS / PROD_KEYS_B64 or the site keys link)
+
+on:
+  workflow_dispatch:
+    inputs:
+      game_url:
+        description: 'Zelda: Ocarina of Time — your own Switch 2 dump link (zip/rar/7z/tar, split RAR part01.rar link, or a .nup; clear it to skip)'
+        required: false
+        default: ''
+        type: string
+      port_url:
+        description: 'Oot-GonDog source link (prefilled with sthifen/Oot-GonDog tag source tarball)'
+        required: false
+        default: 'https://github.com/sthifen/Oot-GonDog/archive/refs/tags/prueba130.tar.gz'
+        type: string
+      prod_keys_url:
+        description: 'prod.keys link for the title NSP (prefilled with the site page; not used when the PROD_KEYS secret is set)'
+        required: false
+        default: 'https://ninten2.ir/emulators/switch-firmware-keys/download/22'
+        type: string
+      site_url:
+        description: 'Existing page on the site to replace its download links (optional, e.g. https://ninten2.ir/downloads/...)'
+        required: false
+        type: string
+      platform:
+        description: '🎮 پلتفرم عنوان'
+        required: false
+        default: 'Homebrew'
+        type: choice
+        options:
+          - 'Homebrew'
+          - 'Nintendo Switch'
+          - 'Nintendo Switch 2'
+      force_reupload:
+        description: 'Force uploading the archive parts again (skip reusing files already on the cloud)'
+        required: false
+        default: false
+        type: boolean
+      archive_password:
+        description: '🔑 رمز فایل فشرده دامپ (در صورت وجود)'
+        required: false
+        default: ''
+        type: string
+
+jobs:
+  # ---------------------------------------------------------------- 1. download source + game dump
+  prepare:
+    name: 📥 Download Oot-GonDog source + game dump
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 🔎 Locate the Oot port scripts
+        shell: bash
+        run: |
+          DIR=""
+          for d in scripts/youtube-downloader/oot-ports oot-ports . scripts; do
+            if [ -f "$d/download_game.cjs" ] && [ -f "$d/build_package.cjs" ]; then DIR="$d"; break; fi
+          done
+          if [ -z "$DIR" ]; then
+            echo "❌ The oot-ports folder was not found in this repository."
+            echo "   Copy scripts/youtube-downloader/oot-ports (and shank-ports) next to this repo's sync_games.cjs."
+            exit 1
+          fi
+          echo "OOT_DIR=$DIR" >> "$GITHUB_ENV"
+          echo "📁 Using the Oot port scripts from: $DIR"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install download tools (aria2, 7z, unrar, zip, unzip, python3)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y aria2 p7zip-full unrar zip unzip python3 python3-pip || sudo apt-get install -y aria2 p7zip-full unrar-free zip unzip python3 python3-pip
+          pip install gdown backports.zstd || pip3 install gdown backports.zstd || true
+
+      - name: Download Oot-GonDog source + game dump
+        env:
+          URL: ${{ github.event.inputs.game_url }}
+          PORT_URL: ${{ github.event.inputs.port_url }}
+          ARCHIVE_PASSWORD: ${{ github.event.inputs.archive_password }}
+        run: |
+          DL_ARGS=(--port oot --url "$URL" --port-url "$PORT_URL" --out build/inputs/oot)
+          if [ -n "${ARCHIVE_PASSWORD:-}" ]; then DL_ARGS+=(--archive-password "$ARCHIVE_PASSWORD"); fi
+          node "$OOT_DIR/download_game.cjs" "${DL_ARGS[@]}"
+
+      - name: 📦 Upload prepared inputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oot-input
+          path: build/inputs/oot
+          compression-level: 0
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------- 2. build the SD package (ZIP)
+  build:
+    name: 🔧 Build SD package (runtime + shaders + RomFS image + NSP + zip)
+    needs: [prepare]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 🔎 Locate the Oot port scripts
+        shell: bash
+        run: |
+          DIR=""
+          for d in scripts/youtube-downloader/oot-ports oot-ports . scripts; do
+            if [ -f "$d/build_package.cjs" ] && [ -f "$d/download_game.cjs" ]; then DIR="$d"; break; fi
+          done
+          if [ -z "$DIR" ]; then
+            echo "❌ The oot-ports folder was not found in this repository."
+            exit 1
+          fi
+          echo "OOT_DIR=$DIR" >> "$GITHUB_ENV"
+          echo "SHANK_DIR=$(dirname "$DIR")/shank-ports" >> "$GITHUB_ENV"
+          echo "📁 Using the Oot port scripts from: $DIR"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Free disk space (keeps Docker)
+        shell: bash
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache /usr/local/lib/node_modules /usr/share/swift || true
+          sudo apt-get clean
+          df -h /
+
+      - name: Install host tools (meson, ninja, mako, python3 venv, numpy, libzstd, Mesa EGL, ffmpeg, archives)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential git make cmake ninja-build pkg-config meson bison flex \
+            python3 python3-venv python3-pip python3-mako python3-numpy \
+            libzstd1 libzstd-dev libegl1 libgl1-mesa-dri \
+            ffmpeg zip unzip p7zip-full curl wget aria2 xz-utils
+          python3 -c "import numpy; print('numpy', numpy.__version__)"
+          dotnet --version
+
+      - name: Install devkitPro (devkitA64, libnx, deko3d, uam, switch-glm, switch-tools)
+        run: |
+          wget -q https://apt.devkitpro.org/install-devkitpro-pacman -O /tmp/install-devkitpro-pacman
+          sudo bash /tmp/install-devkitpro-pacman
+          sudo dkp-pacman -Sy --noconfirm --needed devkitA64 libnx deko3d uam switch-glm switch-tools
+          echo "DEVKITPRO=/opt/devkitpro" >> "$GITHUB_ENV"
+          echo "/opt/devkitpro/tools/bin" >> "$GITHUB_PATH"
+          echo "/opt/devkitpro/devkitA64/bin" >> "$GITHUB_PATH"
+          ls /opt/devkitpro/tools/bin | head -20
+
+      - name: Install astcenc (texture diet)
+        run: |
+          curl -fsSL -o /tmp/astcenc.zip "https://github.com/ARM-software/astc-encoder/releases/download/5.7.1/astcenc-5.7.1-linux-x64.zip"
+          rm -rf /tmp/astcenc && mkdir -p /tmp/astcenc
+          unzip -q /tmp/astcenc.zip -d /tmp/astcenc
+          BIN=$(find /tmp/astcenc -type f -name 'astcenc*' -perm -u+x | head -n 1)
+          if [ -z "$BIN" ]; then BIN=$(find /tmp/astcenc -type f -name 'astcenc*' | head -n 1); fi
+          test -n "$BIN"
+          sudo install -m 755 "$BIN" /usr/local/bin/astcenc
+          astcenc -version | head -n 3
+
+      - name: Download prepared inputs
+        uses: actions/download-artifact@v4
+        with:
+          name: oot-input
+          path: inputs/oot
+
+      - name: Check the dump link was given
+        shell: bash
+        run: |
+          if [ ! -f inputs/oot/input.json ]; then
+            echo "::error::inputs/oot/input.json is missing (the prepare job failed)"
+            exit 1
+          fi
+          if node -e "process.exit(require('./inputs/oot/input.json').skip ? 0 : 1)"; then
+            echo "⏭️  No game dump link given, skipping the build."
+            echo "SKIP_BUILD=1" >> "$GITHUB_ENV"
+          fi
+          cat inputs/oot/input.json
+
+      - name: Prepare prod.keys (PROD_KEYS secret, else the site link)
+        if: env.SKIP_BUILD != '1'
+        shell: bash
+        env:
+          PROD_KEYS_B64: ${{ secrets.PROD_KEYS_B64 }}
+          PROD_KEYS: ${{ secrets.PROD_KEYS }}
+          PROD_KEYS_URL: ${{ github.event.inputs.prod_keys_url }}
+        run: |
+          if [ -n "$PROD_KEYS_B64" ]; then
+            printf '%s' "$PROD_KEYS_B64" | base64 -d > prod.keys
+            echo "prod.keys written from secret PROD_KEYS_B64"
+          elif [ -n "$PROD_KEYS" ]; then
+            printf '%s' "$PROD_KEYS" > prod.keys
+            echo "prod.keys written from secret PROD_KEYS"
+          else
+            url="${PROD_KEYS_URL:-https://ninten2.ir/emulators/switch-firmware-keys/download/22}"
+            node "$SHANK_DIR/fetch_keys.cjs" --url "$url" --out prod.keys
+          fi
+          if [ ! -s prod.keys ]; then
+            echo "::error::prod.keys is missing (secret empty and the site link did not give a keys file)"
+            exit 1
+          fi
+          echo "KEYS_FILE=$PWD/prod.keys" >> "$GITHUB_ENV"
+
+      - name: Build Zelda Ocarina of Time SD package
+        if: env.SKIP_BUILD != '1'
+        shell: bash
+        run: |
+          set -o pipefail
+          node "$OOT_DIR/build_package.cjs" --port oot --input inputs/oot --work work/oot --out out/oot \
+            --keys "$KEYS_FILE" --jobs "$(nproc)" 2>&1 | tee build-oot.log
+
+      - name: 📦 Upload Zelda Ocarina of Time SD package
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oot-package
+          path: out/oot
+          compression-level: 0
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------- 3. publish like sync_games
+  publish:
+    name: ☁️ Direct host + site (IGN data)
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      SITE_URL: ${{ vars.SITE_URL || secrets.SITE_URL }}
+      SYNC_API_TOKEN: ${{ secrets.SYNC_API_TOKEN || vars.SYNC_API_TOKEN }}
+      HOST_UPLOAD_URL: ${{ secrets.HOST_UPLOAD_URL }}
+      HOST_UPLOAD_TOKEN: ${{ secrets.HOST_UPLOAD_TOKEN }}
+      HOST_UPLOAD_CONCURRENCY: ${{ vars.HOST_UPLOAD_CONCURRENCY || '8' }}
+      HOST_UPLOAD_PRIMARY: ${{ vars.HOST_UPLOAD_PRIMARY || 'true' }}
+      ZIP_PASSWORD: ${{ vars.ZIP_PASSWORD || secrets.ZIP_PASSWORD }}
+      FORCE_REUPLOAD: ${{ github.event.inputs.force_reupload }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 🔎 Locate the Oot port scripts
+        shell: bash
+        run: |
+          DIR=""
+          for d in scripts/youtube-downloader/oot-ports oot-ports . scripts; do
+            if [ -f "$d/publish_port.cjs" ] && [ -f "$d/download_game.cjs" ]; then DIR="$d"; break; fi
+          done
+          if [ -z "$DIR" ]; then
+            echo "❌ The oot-ports folder was not found in this repository."
+            exit 1
+          fi
+          echo "OOT_DIR=$DIR" >> "$GITHUB_ENV"
+          echo "📁 Using the Oot port scripts from: $DIR"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install archive tools (rar, 7z, zip)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rar unrar p7zip-full zip unzip
+
+      - name: Download built SD package
+        uses: actions/download-artifact@v4
+        with:
+          name: oot-package
+          path: downloaded/oot
+
+      - name: Publish Zelda Ocarina of Time (metadata + cloud + site page)
+        env:
+          TARGET_SITE_URL: ${{ github.event.inputs.site_url }}
+          PLATFORM: ${{ github.event.inputs.platform }}
+        run: |
+          if [ ! -f downloaded/oot/built.json ]; then echo "The SD package was not built, skipping"; exit 0; fi
+          PKG=$(node -p "require('./downloaded/oot/built.json').package")
+          node "$OOT_DIR/publish_port.cjs" \
+            --port oot --package "downloaded/oot/$PKG" --out publish/oot \
+            --part-size-mb 2048 \
+            --platform "${PLATFORM:-Homebrew}" ${TARGET_SITE_URL:+--target-site-url "$TARGET_SITE_URL"}
+
+      - name: 📋 Summary
+        if: always()
+        run: |
+          echo "### 🎮 Zelda Ocarina of Time Switch Port (Oot-GonDog / Ounce2NX, SD package)" >> $GITHUB_STEP_SUMMARY
+          echo "- **زمان اجرا:** $(date -u)" >> $GITHUB_STEP_SUMMARY
+          echo "- **پلتفرم:** ${{ github.event.inputs.platform }}" >> $GITHUB_STEP_SUMMARY
+          ls -la publish/* 2>/dev/null >> $GITHUB_STEP_SUMMARY || true
