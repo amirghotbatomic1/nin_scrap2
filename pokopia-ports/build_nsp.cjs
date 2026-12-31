@@ -267,6 +267,27 @@ async function run_() {
             }
         }
     }
+    // Work around upstream Ounce2NX issue #241 (v0.1.8): check_swap_targets
+    // rejects shader_swap replacements whose replaced shader is not in this
+    // build. Only require a replacement when the shader it replaces is in
+    // the pack (see PR #238).
+    const sdftpPath = path.join(repoDir, 'scripts', 'sdftp.py');
+    if (fs.existsSync(sdftpPath)) {
+        let sdftpSrc = fs.readFileSync(sdftpPath, 'utf8');
+        // Match the line whether or not it has already been patched, so the
+        // fix is applied even if upstream's whitespace differs slightly.
+        const re = /for m in swaps if int\(m\.group\(3\), 16\) not in have\]/;
+        if (re.test(sdftpSrc)) {
+            sdftpSrc = sdftpSrc.replace(re, 'for m in swaps if int(m.group(2), 16) in have and int(m.group(3), 16) not in have]');
+            fs.writeFileSync(sdftpPath, sdftpSrc);
+            console.log('    🩹 Patched scripts/sdftp.py (upstream issue #241)');
+        } else if (sdftpSrc.includes('int(m.group(2), 16) in have and int(m.group(3), 16) not in have')) {
+            console.log('    🩹 scripts/sdftp.py already patched (upstream issue #241)');
+        } else {
+            console.warn('    ⚠️  Could not find the check_swap_targets line to patch in scripts/sdftp.py');
+        }
+    }
+
     const profileDir = path.join(repoDir, 'games', cfg.folder);
     if (!fs.existsSync(path.join(profileDir, 'profile.ini'))) {
         throw new Error(`The profile games/${cfg.folder}/profile.ini is missing in the Ounce2NX source.`);

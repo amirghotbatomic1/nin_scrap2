@@ -341,23 +341,49 @@ function unpackInnerTar(destDir) {
     }
 }
 
-function extractArchive(archivePath, destDir) {
+function extractArchive(archivePath, destDir, password = '') {
     ensureDir(destDir);
+    const pw = String(password || '').trim();
     const attempts = [];
     // RAR: unrar first (7z fails on some RAR5 and multi-volume sets).
     const isRar = /\.rar$/i.test(archivePath) || archiveKindByContent(archivePath) === 'rar';
     // tar family: tar first, because `7z x foo.tar.gz` extracts only the inner foo.tar file.
     const headKind = archiveKindByContent(archivePath);
     const isTarFamily = /\.(tar|tgz|tbz2?|txz|tar\.(gz|bz2|xz))$/i.test(archivePath) || headKind === 'tar' || headKind === 'gz';
-    if (isRar && whichSync('unrar')) attempts.push(['unrar', ['x', '-o+', '-y', archivePath, destDir + path.sep]]);
+    if (isRar && whichSync('unrar')) {
+        const args = ['x', '-o+', '-y'];
+        if (pw) args.push(`-p${pw}`);
+        args.push(archivePath, destDir + path.sep);
+        attempts.push(['unrar', args]);
+    }
     if (isTarFamily) {
         if (whichSync('tar')) attempts.push(['tar', ['-xf', archivePath, '-C', destDir]]);
         if (whichSync('bsdtar')) attempts.push(['bsdtar', ['-xf', archivePath, '-C', destDir]]);
     }
-    if (whichSync('7z')) attempts.push(['7z', ['x', '-y', `-o${destDir}`, archivePath]]);
-    if (whichSync('7za')) attempts.push(['7za', ['x', '-y', `-o${destDir}`, archivePath]]);
-    if (!isRar && whichSync('unrar')) attempts.push(['unrar', ['x', '-o+', '-y', archivePath, destDir + path.sep]]);
-    if (whichSync('unzip')) attempts.push(['unzip', ['-o', '-q', archivePath, '-d', destDir]]);
+    if (whichSync('7z')) {
+        const args = ['x', '-y'];
+        if (pw) args.push(`-p${pw}`);
+        args.push(`-o${destDir}`, archivePath);
+        attempts.push(['7z', args]);
+    }
+    if (whichSync('7za')) {
+        const args = ['x', '-y'];
+        if (pw) args.push(`-p${pw}`);
+        args.push(`-o${destDir}`, archivePath);
+        attempts.push(['7za', args]);
+    }
+    if (!isRar && whichSync('unrar')) {
+        const args = ['x', '-o+', '-y'];
+        if (pw) args.push(`-p${pw}`);
+        args.push(archivePath, destDir + path.sep);
+        attempts.push(['unrar', args]);
+    }
+    if (whichSync('unzip')) {
+        const args = ['-o', '-q'];
+        if (pw) args.push('-P', pw);
+        args.push(archivePath, '-d', destDir);
+        attempts.push(['unzip', args]);
+    }
     if (!isTarFamily && whichSync('tar')) attempts.push(['tar', ['-xf', archivePath, '-C', destDir]]);
     if (!isTarFamily && whichSync('bsdtar')) attempts.push(['bsdtar', ['-xf', archivePath, '-C', destDir]]);
     if (process.platform === 'win32') {
@@ -444,16 +470,16 @@ function deleteArchiveSet(archivePath) {
 /**
  * Extracts inner archives as well (and deletes the archive files afterwards to save disk space).
  */
-function extractNested(dir, depth = 0) {
+function extractNested(dir, depth = 0, password = '') {
     if (depth > 3) return dir;
     const nested = findNestedArchives(dir);
     for (const archive of nested) {
         const out = `${archive}.extracted`;
         fs.rmSync(out, { recursive: true, force: true });
         console.log(`    🗜️  Extracting inner archive: ${path.basename(archive)}`);
-        extractArchive(archive, out);
+        extractArchive(archive, out, password);
         deleteArchiveSet(archive);
-        extractNested(out, depth + 1);
+        extractNested(out, depth + 1, password);
     }
     return dir;
 }

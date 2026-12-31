@@ -228,6 +228,24 @@ async function run() {
     }
     if (walkFiles(romfsDir).length < 10) throw new Error(`The dump romfs folder (${romfsDir}) looks empty.`);
 
+    // Work around upstream Ounce2NX issue #241 (v0.1.8): check_swap_targets rejects
+    // shader_swap replacements whose replaced shader is not in this build. Only require a
+    // replacement when the shader it replaces is in the pack (see PR #238).
+    const sdftpPath = path.join(repoDir, 'scripts', 'sdftp.py');
+    if (fs.existsSync(sdftpPath)) {
+        let sdftpSrc = fs.readFileSync(sdftpPath, 'utf8');
+        const re = /for m in swaps if int\(m\.group\(3\), 16\) not in have\]/;
+        if (re.test(sdftpSrc)) {
+            sdftpSrc = sdftpSrc.replace(re, 'for m in swaps if int(m.group(2), 16) in have and int(m.group(3), 16) not in have]');
+            fs.writeFileSync(sdftpPath, sdftpSrc);
+            console.log('    🩹 Patched scripts/sdftp.py (upstream issue #241)');
+        } else if (sdftpSrc.includes('int(m.group(2), 16) in have and int(m.group(3), 16) not in have')) {
+            console.log('    🩹 scripts/sdftp.py already patched (upstream issue #241)');
+        } else {
+            console.warn('    ⚠️  Could not find the check_swap_targets line to patch in scripts/sdftp.py');
+        }
+    }
+
     // prod.keys: pack-game.py needs it to pack the title. It is never stored in the package.
     const rawKeys = params.keys || process.env.PROD_KEYS_PATH || '';
     if (!rawKeys || !fs.existsSync(String(rawKeys)) || fs.statSync(String(rawKeys)).size === 0) {

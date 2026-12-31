@@ -334,13 +334,13 @@ async function prepareDownload({ explicitUrl, localFile, defaultUrls, outSubdir,
     return { downloaded, local: false, url: candidates.find((c) => c) };
 }
 
-async function extractIfArchive(filePath, destDir, { flatten = false, deleteArchive = true } = {}) {
+async function extractIfArchive(filePath, destDir, { flatten = false, deleteArchive = true, password = '' } = {}) {
     if (!filePath || !fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) return filePath;
     if (!isArchive(filePath)) return filePath;
     console.log(`    🗜️  Archive detected (${path.extname(filePath) || archiveKindByContent(filePath)})`);
     fs.rmSync(destDir, { recursive: true, force: true });
     console.log(`    🗜️  Extracting archive...`);
-    extractArchive(filePath, destDir);
+    extractArchive(filePath, destDir, password);
     if (flatten) stripTopLevel(destDir);
     if (deleteArchive) {
         try {
@@ -355,6 +355,7 @@ async function extractIfArchive(filePath, destDir, { flatten = false, deleteArch
 async function run() {
     const params = parseArgs();
     const portId = params.port || 'oot';
+    const archivePassword = params.password || params['archive-password'] || params['archive_password'] || process.env.ARCHIVE_PASSWORD || '';
     const cfg = portConfig(portId);
     const outDir = ensureDir(params.out || path.join('build', 'inputs', portId));
     const resultFile = path.join(outDir, 'input.json');
@@ -432,6 +433,7 @@ async function run() {
             gameSearchRoot = await extractIfArchive(gamePrepared.downloaded, path.join(outDir, 'game'), {
                 flatten: false,
                 deleteArchive: !gamePrepared.local,
+                password: archivePassword,
             });
             extracted = true;
             if (!gamePrepared.local) {
@@ -449,7 +451,7 @@ async function run() {
     let found = !nupFile && findGameRoot(gameSearchRoot);
     if (!found && extracted && fs.existsSync(gameSearchRoot) && fs.statSync(gameSearchRoot).isDirectory()) {
         // the archive may hold inner archives (e.g. a .rar with a .zip) or a .nup file
-        extractNested(gameSearchRoot);
+        extractNested(gameSearchRoot, 0, archivePassword);
         found = findGameRoot(gameSearchRoot);
         if (!found) {
             const nup = walkFiles(gameSearchRoot).find(isNup);

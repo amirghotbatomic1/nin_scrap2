@@ -35,6 +35,8 @@ cd "$SCRIPT_DIR"
 PORT="oot"
 GAME_URL="${GAME_URL:-}"
 GAME_FILE="${GAME_FILE:-}"
+ARCHIVE_PASSWORD="${ARCHIVE_PASSWORD:-}"
+export ARCHIVE_PASSWORD
 PORT_URL="${PORT_URL:-}"
 PORT_FILE="${PORT_FILE:-}"
 SITE_PAGE_URL="${SITE_PAGE_URL:-${TARGET_SITE_URL:-}}"
@@ -73,6 +75,8 @@ Options:
   --port-file <path>      Local Oot-GonDog source archive or folder (instead of --port-url).
   --keys <file>           prod.keys file for the title NSP (instead of PROD_KEYS /
                           PROD_KEYS_B64 / the site link).
+  --archive-password <pw> Password for a password-protected dump archive (or set
+                          ARCHIVE_PASSWORD).
   --prod-keys-url <url>   Keys link used when no keys env is set (default: the site keys page).
   --site-url <url>        Existing site page whose download links should be replaced.
   --platform <name>       Homebrew (default), "Nintendo Switch" or "Nintendo Switch 2".
@@ -154,6 +158,10 @@ while [ $# -gt 0 ]; do
         --url=*) GAME_URL="${1#*=}"; shift ;;
         --file) GAME_FILE="${2:-}"; shift 2 ;;
         --file=*) GAME_FILE="${1#*=}"; shift ;;
+        --archive-password) ARCHIVE_PASSWORD="${2:-}"; shift 2 ;;
+        --archive-password=*) ARCHIVE_PASSWORD="${1#*=}"; shift ;;
+        --password) ARCHIVE_PASSWORD="${2:-}"; shift 2 ;;
+        --password=*) ARCHIVE_PASSWORD="${1#*=}"; shift ;;
         --port-url) PORT_URL="${2:-}"; shift 2 ;;
         --port-url=*) PORT_URL="${1#*=}"; shift ;;
         --port-file) PORT_FILE="${2:-}"; shift 2 ;;
@@ -644,6 +652,7 @@ if [ "$DO_PREPARE" = 1 ]; then
     fi
     [ -n "$PORT_URL" ] && dl_args+=(--port-url "$PORT_URL")
     [ -n "$PORT_FILE" ] && dl_args+=(--port-file "$PORT_FILE")
+    [ -n "$ARCHIVE_PASSWORD" ] && dl_args+=(--archive-password "$ARCHIVE_PASSWORD")
     node "$SCRIPT_DIR/download_game.cjs" "${dl_args[@]}"
     if node -e 'process.exit(require(process.argv[1]).skip ? 0 : 1)' "$INPUT_DIR/input.json"; then
         echo "❌ The dump link was empty (input.json is marked skip). Give --url or --file."
