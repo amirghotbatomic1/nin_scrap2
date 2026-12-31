@@ -18,7 +18,7 @@ on:
   workflow_dispatch:
     inputs:
       game_url:
-        description: 'GTA V — Xbox 360 discs link (prefilled with archive.org; TU27 comes from archive.org too; clear it to skip)'
+        description: 'GTA V — Xbox 360 discs link. WARNING: the default JPN copy does NOT match the TU27 (XEX/XEXP mismatch). You must provide a US/NTSC retail copy whose XEX signature is the port edition. TU27 comes from archive.org. Clear to skip.'
         required: false
         default: 'https://archive.org/download/grand-theft-auto-v-jpn-xbox-360-hr/Grand_Theft_Auto_V_JPN_XBOX360-HR.rar'
         type: string
@@ -223,7 +223,7 @@ jobs:
           TARGET_SITE_URL: ${{ github.event.inputs.site_url }}
           PLATFORM: ${{ github.event.inputs.platform }}
         run: |
-          if [ ! -f downloaded/gtav/built.json ]; then echo "The SD package was not built, skipping"; exit 0; fi
+          if [ ! -f downloaded/gtav/built.json ]; then echo "The SD package was not built (likely XEX/XEXP edition mismatch: the default JPN game does not match the TU27). Provide a US/NTSC retail copy via game_url."; exit 0; fi
           PKG=$(node -p "require('./downloaded/gtav/built.json').package")
           node "$GTAV_DIR/publish_port.cjs" \
             --port gtav --package "downloaded/gtav/$PKG" --out publish/gtav \
