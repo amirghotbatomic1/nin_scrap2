@@ -342,6 +342,9 @@ function unpackInnerTar(destDir) {
 }
 
 function extractArchive(archivePath, destDir, password = '') {
+    const originalDestDir = destDir;
+    archivePath = path.resolve(archivePath);
+    destDir = path.resolve(destDir);
     ensureDir(destDir);
     const pw = String(password || '').trim();
     const attempts = [];
@@ -419,13 +422,12 @@ function extractArchive(archivePath, destDir, password = '') {
             const out = execSync([cmd, ...args].map((a) => (/[\s"()]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a)).join(' '), {
                 stdio: 'pipe',
                 shell: true,
-                cwd: path.dirname(archivePath),
                 encoding: 'utf8',
                 maxBuffer: 64 * 1024 * 1024,
             });
             if (fs.readdirSync(destDir).length > 0) {
                 unpackInnerTar(destDir);
-                return destDir;
+                return originalDestDir;
             }
             failures.push(`${cmd}: produced no output`);
         } catch (e) {
