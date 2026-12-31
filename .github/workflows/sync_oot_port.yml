@@ -169,8 +169,19 @@ jobs:
 
       - name: Install devkitPro (devkitA64, libnx, deko3d, uam, switch-glm, switch-tools)
         run: |
-          wget -q https://apt.devkitpro.org/install-devkitpro-pacman -O /tmp/install-devkitpro-pacman
-          sudo bash /tmp/install-devkitpro-pacman
+          # Add the devkitPro apt repository ourselves: the upstream installer calls
+          # apt-get without -y and can hang on a prompt on a non-interactive runner.
+          sudo apt-get update
+          sudo apt-get install -y wget ca-certificates
+          sudo mkdir -p /usr/share/keyring
+          if [ ! -f /usr/share/keyring/devkitpro-pub.gpg ]; then
+            sudo wget -q -U "dkp apt" -O /usr/share/keyring/devkitpro-pub.gpg \
+              https://apt.devkitpro.org/devkitpro-pub.gpg
+          fi
+          echo 'deb [signed-by=/usr/share/keyring/devkitpro-pub.gpg] https://apt.devkitpro.org stable main' \
+            | sudo tee /etc/apt/sources.list.d/devkitpro.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y devkitpro-pacman
           sudo dkp-pacman -Sy --noconfirm --needed devkitA64 libnx deko3d uam switch-glm switch-tools
           echo "DEVKITPRO=/opt/devkitpro" >> "$GITHUB_ENV"
           echo "/opt/devkitpro/tools/bin" >> "$GITHUB_PATH"

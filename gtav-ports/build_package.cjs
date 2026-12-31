@@ -117,8 +117,123 @@ function run() {
         if (fs.existsSync(gfPath)) {
             let gf = fs.readFileSync(gfPath, 'utf8');
             const before = gf;
-            gf = gf.replace(/        return INSTALL\n    return None/g, '        return INSTALL\n    return INSTALL');
-            gf = gf.replace(/        return PLAY\n    return None/g, '        return PLAY\n    return INSTALL');
+
+            // 1. Make disc_kind more lenient: any file path containing the title ID (545408A7)
+            //    counts as an install-disc indicator, not just the exact package regex.
+            const oldDiscKind = `def disc_kind(files):
+    if {'default.xex', 'common.rpf', 'xbox360a.rpf'} <= files.keys():
+        return PLAY
+    if any(PACKAGE.search(name) for name in files):
+        return INSTALL
+    return None`;
+            const newDiscKind = `def disc_kind(files):
+    keys = {n.lower() for n in files}
+    # Install disc: has install packages (title ID + package number)
+    if any(PACKAGE.search(name) for name in files):
+        return INSTALL
+    # Fallback: any file path containing the title ID counts as an install indicator
+    if any('545408a7' in name.lower() for name in files):
+        return INSTALL
+    if {'default.xex', 'common.rpf', 'xbox360a.rpf'} <= keys:
+        return PLAY
+    return None`;
+            gf = gf.replace(oldDiscKind, newDiscKind);
+
+            // 2. Make sources() robust: if no disc is classified as INSTALL (e.g. regional
+            //    dumps where the install disc lacks recognizable packages), fall back to
+            //    treating an unclassified disc, or the disc without play-specific files
+            //    (xbox360b.rpf / audio_rel.rpf), as the Install disc.
+            const oldSources = `def sources(folder):
+    found, notes = {}, []
+    for path in files_in(folder):
+        name = path.relative_to(folder)
+        if path.suffix.lower() == '.iso':
+            try:
+                kind = disc_kind(disc_files(path)[1])
+            except extract_iso.ExtractError as error:
+                notes.append(f'{name}: {error}')
+                continue
+            if kind:
+                found[kind] = path
+            else:
+                notes.append(f'{name}: this disc is not GTA V for the Xbox 360')
+            continue
+        with path.open('rb') as f:
+            if f.read(4) not in (b'LIVE', b'PIRS', b'CON '):
+                continue
+        try:
+            package = stfs_extract.Stfs(path)
+        except ValueError as error:
+            notes.append(f'{name}: {error}')
+            continue
+        if package.title_id != TITLE_ID:
+            notes.append(f'{name}: this package is not from GTA V')
+            continue
+        problem = update_problem(package)
+        if problem:
+            notes.append(f'{name}: {problem}')
+        else:
+            found[UPDATE] = path
+    return found, notes`;
+            const newSources = `def sources(folder):
+    found, notes = {}, []
+    discs = []
+    for path in files_in(folder):
+        name = path.relative_to(folder)
+        if path.suffix.lower() == '.iso':
+            try:
+                df = disc_files(path)
+                files = df[1]
+                kind = disc_kind(files)
+            except extract_iso.ExtractError as error:
+                notes.append(f'{name}: {error}')
+                continue
+            discs.append((path, files, kind))
+            if kind:
+                found.setdefault(kind, path)
+            else:
+                notes.append(f'{name}: this disc is not GTA V for the Xbox 360')
+            continue
+        with path.open('rb') as f:
+            if f.read(4) not in (b'LIVE', b'PIRS', b'CON '):
+                continue
+        try:
+            package = stfs_extract.Stfs(path)
+        except ValueError as error:
+            notes.append(f'{name}: {error}')
+            continue
+        if package.title_id != TITLE_ID:
+            notes.append(f'{name}: this package is not from GTA V')
+            continue
+        problem = update_problem(package)
+        if problem:
+            notes.append(f'{name}: {problem}')
+        else:
+            found[UPDATE] = path
+    # Fallback: if INSTALL is missing but we have discs, classify one as INSTALL.
+    if INSTALL not in found and discs:
+        unclassified = [d for d in discs if d[2] is None]
+        if unclassified:
+            found[INSTALL] = unclassified[0][0]
+        else:
+            play_specific = {'xbox360b.rpf', 'audio_rel.rpf'}
+            chosen = None
+            for path, files, kind in discs:
+                if not (play_specific & {n.lower() for n in files}):
+                    chosen = path
+                    break
+            if chosen is None:
+                chosen = min(discs, key=lambda d: sum(e['size'] for e in d[1].values()))[0]
+            found[INSTALL] = chosen
+        # Make sure PLAY points to a different disc than INSTALL.
+        if found.get(PLAY) == found[INSTALL] or PLAY not in found:
+            for path, files, kind in discs:
+                if path != found[INSTALL]:
+                    found[PLAY] = path
+                    break
+    return found, notes`;
+            gf = gf.replace(oldSources, newSources);
+
             if (gf !== before) {
                 fs.writeFileSync(gfPath, gf);
                 console.log('    🩹 Patched tools/docker/game_folder.py (install-disc fallback)');

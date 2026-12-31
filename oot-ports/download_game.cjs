@@ -40,6 +40,7 @@ const {
     extractNested,
     stripTopLevel,
     sanitizeFilename,
+    walkFiles,
     writeResult,
 } = require('./oot_ports_common.cjs');
 
