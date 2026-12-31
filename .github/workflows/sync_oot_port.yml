@@ -23,7 +23,7 @@ on:
   workflow_dispatch:
     inputs:
       game_url:
-        description: 'Zelda: Ocarina of Time — your own Switch 2 dump link (zip/rar/7z/tar, split RAR part01.rar link, or a .nup; clear it to skip)'
+        description: 'Zelda: Ocarina of Time — your own Switch 2 dump link (zip/rar/7z/tar, split RAR part01.rar link, or a .nup/.nsp container; clear it to skip)'
         required: false
         default: ''
         type: string
@@ -95,7 +95,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y aria2 p7zip-full unrar libarchive-tools zip unzip python3 python3-pip \
             || sudo apt-get install -y aria2 p7zip-full unrar-free libarchive-tools zip unzip python3 python3-pip
-          pip install gdown backports.zstd || pip3 install gdown backports.zstd || true
+          pip install gdown backports.zstd lz4 || pip3 install gdown backports.zstd lz4 || true
           command -v unrar && unrar | head -n 2 || true
 
       - name: Download Oot-GonDog source + game dump

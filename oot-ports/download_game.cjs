@@ -127,7 +127,7 @@ async function resolveDownload(url, dir, nameHintFallback) {
     } catch {
         /* ignore */
     }
-    if (!nameHint || !/\.(zip|rar|7z|tar|tgz|gz|bin|nup)$/i.test(nameHint)) {
+    if (!nameHint || !/\.(zip|rar|7z|tar|tgz|gz|bin|nup|nsp|xci|nsz|xcz)$/i.test(nameHint)) {
         nameHint = nameHintFallback || 'download.bin';
     }
     const target = path.join(dir, sanitizeFilename(nameHint));
@@ -238,6 +238,26 @@ async function downloadRarParts(firstPath, url) {
 
 function isArchive(filePath) {
     return isArchiveName(filePath) || Boolean(archiveKindByContent(filePath));
+}
+
+/**
+ * A Switch 2 dump container that tools/host/o2n_nup.py can read: a .nup file, or an .nsp/.xci/.nsz/.xcz
+ * (these are PFS0 containers and ninten2.ir ships NUP dumps under a .nsp name), or any file whose
+ * first 4 bytes are the PFS0 magic (0x50 0x46 0x53 0x30).
+ */
+function isContainerFile(filePath) {
+    if (!filePath) return false;
+    if (/\.(nup|nsp|xci|nsz|xcz)$/i.test(String(filePath))) return true;
+    try {
+        if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) return false;
+        const fd = fs.openSync(filePath, 'r');
+        const buf = Buffer.alloc(4);
+        const n = fs.readSync(fd, buf, 0, 4, 0);
+        fs.closeSync(fd);
+        return n === 4 && buf[0] === 0x50 && buf[1] === 0x46 && buf[2] === 0x53 && buf[3] === 0x30;
+    } catch {
+        return false;
+    }
 }
 
 function listDirs(dir, out = []) {
@@ -429,10 +449,14 @@ async function run() {
     let gameSearchRoot = gamePrepared.downloaded;
     let extracted = false;
     let nupFile = null;
-    const isNup = (f) => /\.nup$/i.test(f);
+    // A Switch 2 dump container: a .nup (NUP, SPEC v1), or an .nsp/.xci that is really a
+    // NUP container (ninten2.ir ships these as "…NUP_ROM_Download.nsp"). Such files are read
+    // by tools/host/o2n_nup.py, which writes updates/<version>/exefs + romfs.
+    const isContainer = (f) => isContainerFile(f);
     if (fs.statSync(gamePrepared.downloaded).isFile()) {
-        if (isNup(gamePrepared.downloaded)) {
+        if (isContainer(gamePrepared.downloaded)) {
             nupFile = gamePrepared.downloaded;
+            console.log(`    📄 Dump container given directly: ${path.basename(gamePrepared.downloaded)}`);
         } else if (isArchive(gamePrepared.downloaded)) {
             gameSearchRoot = await extractIfArchive(gamePrepared.downloaded, path.join(outDir, 'game'), {
                 flatten: false,
@@ -458,23 +482,37 @@ async function run() {
         extractNested(gameSearchRoot, 0, archivePassword);
         found = findGameRoot(gameSearchRoot);
         if (!found) {
-            const nup = walkFiles(gameSearchRoot).find(isNup);
-            if (nup) nupFile = nup;
+            const nup = walkFiles(gameSearchRoot).find(isContainer);
+            if (nup) {
+                nupFile = nup;
+                console.log(`    📄 Container found in extracted archive: ${path.basename(nup)}`);
+            }
+        }
+        if (!found && !nupFile) {
+            const listed = walkFiles(gameSearchRoot).map((f) => path.relative(gameSearchRoot, f)).slice(0, 20);
+            console.warn(`    ⚠️  Extracted tree (first ${listed.length} file(s)): ${listed.join(', ') || '(empty)'}`);
         }
     }
     if (!found && nupFile) {
         // Extract the NUP into <out>/game: tools/host/o2n_nup.py writes updates/<version>/ and dlc/.
         const nupOut = ensureDir(path.join(outDir, 'game'));
-        console.log(`    🗜️  NUP file detected, extracting with tools/host/o2n_nup.py...`);
+        console.log(`    🗜️  Switch 2 dump container detected: ${path.basename(nupFile)}; extracting with tools/host/o2n_nup.py...`);
         execSync(`python3 -I "${path.join(portDir, 'tools', 'host', 'o2n_nup.py')}" extract "${nupFile}" "${nupOut}" --version ${cfg.gameUpdate}`, { stdio: 'inherit' });
         gameSearchRoot = nupOut;
         found = findGameRoot(gameSearchRoot);
+        if (!gamePrepared.local) {
+            try {
+                if (fs.existsSync(nupFile) && fs.statSync(nupFile).isFile()) fs.unlinkSync(nupFile);
+            } catch {
+                /* ignore */
+            }
+        }
     }
     if (!found) {
         throw new Error(
             `No Zelda: Ocarina of Time (update ${cfg.gameUpdate}) dump was found in ${path.basename(gamePrepared.downloaded)}: ` +
                 `put updates/${cfg.gameUpdate}/exefs (with main and main.npdm) and updates/${cfg.gameUpdate}/romfs in one folder, ` +
-                'or exefs and romfs side by side, or give a .nup file (dump the game update from your own console first).'
+                'or exefs and romfs side by side, or give a .nup/.nsp container (dump the game update from your own console first).'
         );
     }
     if (found.version && found.version !== String(cfg.gameUpdate)) {

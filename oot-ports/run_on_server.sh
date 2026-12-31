@@ -353,6 +353,15 @@ install_deps() {
                 python3 -m pip install -q gdown ||
                 $SUDO pip3 install -q gdown) >/dev/null 2>&1 || true
         fi
+        # Python modules needed by tools/host/o2n_nup.py (zstd / LZ4B containers).
+        python3 -c 'import zstd' >/dev/null 2>&1 || \
+            (python3 -m pip install --break-system-packages -q backports.zstd ||
+                python3 -m pip install -q backports.zstd ||
+                $SUDO pip3 install -q backports.zstd) >/dev/null 2>&1 || true
+        python3 -c 'import lz4' >/dev/null 2>&1 || \
+            (python3 -m pip install --break-system-packages -q lz4 ||
+                python3 -m pip install -q lz4 ||
+                $SUDO pip3 install -q lz4) >/dev/null 2>&1 || true
     else
         echo "⚠️  apt-get was not found: install the build tools yourself (see sync_oot_port.yml)."
     fi
