@@ -314,7 +314,7 @@ install_deps() {
     echo "▶ Checking and installing the needed tools (apt packages, devkitPro, .NET 10 SDK, astcenc, Node.js 20)"
     if command -v apt-get >/dev/null 2>&1; then
         local need=()
-        for pair in "curl:curl" "git:git" "aria2c:aria2" "7z:p7zip-full" "zip:zip" "unzip:unzip" "python3:python3" \
+        for pair in "curl:curl" "git:git" "aria2c:aria2" "7z:p7zip-full" "bsdtar:libarchive-tools" "zip:zip" "unzip:unzip" "python3:python3" \
             "make:build-essential" "cmake:cmake" "ninja:ninja-build" "pkg-config:pkg-config" "meson:meson" \
             "bison:bison" "flex:flex" "ffmpeg:ffmpeg"; do
             command -v "${pair%%:*}" >/dev/null 2>&1 || need+=("${pair#*:}")
@@ -332,10 +332,16 @@ install_deps() {
         if [ ${#need[@]} -gt 0 ]; then
             apt_install "${need[@]}" || echo "⚠️  Some tools could not be installed: ${need[*]}"
         fi
-        if ! command -v unrar >/dev/null 2>&1 && ! command -v unrar-free >/dev/null 2>&1; then
+        if ! command -v unrar >/dev/null 2>&1; then
+            # unrar lives in the multiverse component; enable it first.
+            if command -v add-apt-repository >/dev/null 2>&1; then
+                $SUDO add-apt-repository -y multiverse >/dev/null 2>&1 || true
+            fi
             apt_install unrar >/dev/null 2>&1 || apt_install unrar-free >/dev/null 2>&1 ||
                 echo "⚠️  No unrar tool could be installed; RAR dump archives may not extract."
         fi
+        command -v unrar >/dev/null 2>&1 && echo "    ✅ unrar: $(unrar 2>&1 | head -n 1)" || true
+        command -v bsdtar >/dev/null 2>&1 && echo "    ✅ bsdtar: $(bsdtar --version 2>&1 | head -n 1)" || true
         if ! command -v rar >/dev/null 2>&1; then
             apt_install rar >/dev/null 2>&1 || echo "ℹ️  'rar' is not available; publish will use 7z instead."
         fi

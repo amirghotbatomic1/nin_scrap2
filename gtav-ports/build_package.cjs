@@ -109,6 +109,22 @@ function run() {
         console.log('    📁 Copying the gtav-nx source into the work folder...');
         copyDir(portDir, repoDir);
 
+        // Make the disc detection tolerant: some disc images (e.g. certain regional releases) are valid
+        // Xbox 360 discs but are not recognised as the Install disc by the upstream disc_kind().
+        // Treat any valid disc that is not the Play disc as the Install disc, so the build does not
+        // stop with "KeyError: the Install disc (disc 1)".
+        const gfPath = path.join(repoDir, 'tools', 'docker', 'game_folder.py');
+        if (fs.existsSync(gfPath)) {
+            let gf = fs.readFileSync(gfPath, 'utf8');
+            const before = gf;
+            gf = gf.replace(/        return INSTALL\n    return None/g, '        return INSTALL\n    return INSTALL');
+            gf = gf.replace(/        return PLAY\n    return None/g, '        return PLAY\n    return INSTALL');
+            if (gf !== before) {
+                fs.writeFileSync(gfPath, gf);
+                console.log('    🩹 Patched tools/docker/game_folder.py (install-disc fallback)');
+            }
+        }
+
         const image = cfg.dockerImage || 'gtav-nx-build';
         console.log('    🐳 Building the gtav-nx build image (tools/docker; first time takes 5 to 40 minutes)...');
         runCmd('docker', ['build', '-t', image, '--build-arg', 'TARGETARCH=amd64', path.join(repoDir, 'tools', 'docker')], {

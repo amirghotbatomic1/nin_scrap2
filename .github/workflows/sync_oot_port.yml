@@ -89,11 +89,14 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Install download tools (aria2, 7z, unrar, zip, unzip, python3)
+      - name: Install download tools (aria2, 7z, unrar, bsdtar, zip, unzip, python3)
         run: |
+          sudo add-apt-repository -y multiverse || true
           sudo apt-get update
-          sudo apt-get install -y aria2 p7zip-full unrar zip unzip python3 python3-pip || sudo apt-get install -y aria2 p7zip-full unrar-free zip unzip python3 python3-pip
+          sudo apt-get install -y aria2 p7zip-full unrar libarchive-tools zip unzip python3 python3-pip \
+            || sudo apt-get install -y aria2 p7zip-full unrar-free libarchive-tools zip unzip python3 python3-pip
           pip install gdown backports.zstd || pip3 install gdown backports.zstd || true
+          command -v unrar && unrar | head -n 2 || true
 
       - name: Download Oot-GonDog source + game dump
         env:
@@ -160,7 +163,7 @@ jobs:
             build-essential git make cmake ninja-build pkg-config meson bison flex \
             python3 python3-venv python3-pip python3-mako python3-numpy \
             libzstd1 libzstd-dev libegl1 libgl1-mesa-dri \
-            ffmpeg zip unzip p7zip-full curl wget aria2 xz-utils
+            ffmpeg zip unzip p7zip-full libarchive-tools curl wget aria2 xz-utils
           python3 -c "import numpy; print('numpy', numpy.__version__)"
           dotnet --version
 

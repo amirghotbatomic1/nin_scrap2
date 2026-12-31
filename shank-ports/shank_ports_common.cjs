@@ -372,6 +372,17 @@ function extractArchive(archivePath, destDir, password = '') {
         args.push(`-o${destDir}`, archivePath);
         attempts.push(['7za', args]);
     }
+    if (whichSync('7zz')) {
+        const args = ['x', '-y'];
+        if (pw) args.push(`-p${pw}`);
+        args.push(`-o${destDir}`, archivePath);
+        attempts.push(['7zz', args]);
+    }
+    if (isRar && whichSync('bsdtar')) {
+        const args = ['-xf', archivePath, '-C', destDir];
+        if (pw) args.push('--passphrase', pw);
+        attempts.push(['bsdtar', args]);
+    }
     if (!isRar && whichSync('unrar')) {
         const args = ['x', '-o+', '-y'];
         if (pw) args.push(`-p${pw}`);
@@ -396,6 +407,7 @@ function extractArchive(archivePath, destDir, password = '') {
 
     let lastErr = null;
     let tried = 0;
+    const failures = [];
     for (const [cmd, args] of attempts) {
         // clear any partial output of a failed extractor before the next attempt
         if (tried++ > 0) {
@@ -404,19 +416,26 @@ function extractArchive(archivePath, destDir, password = '') {
             }
         }
         try {
-            execSync([cmd, ...args].map((a) => (/[\s"()]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a)).join(' '), {
-                stdio: 'ignore',
+            const out = execSync([cmd, ...args].map((a) => (/[\s"()]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a)).join(' '), {
+                stdio: 'pipe',
                 shell: true,
+                cwd: path.dirname(archivePath),
+                encoding: 'utf8',
+                maxBuffer: 64 * 1024 * 1024,
             });
             if (fs.readdirSync(destDir).length > 0) {
                 unpackInnerTar(destDir);
                 return destDir;
             }
+            failures.push(`${cmd}: produced no output`);
         } catch (e) {
+            const msg = [e && e.stderr, e && e.stdout, e && e.message].filter(Boolean).join(' ').trim().replace(/\s+/g, ' ').slice(0, 400);
+            failures.push(`${cmd}: ${msg || 'failed'}`);
+            console.warn(`    ⚠️  ${cmd} failed: ${msg || 'unknown error'}`);
             lastErr = e;
         }
     }
-    throw new Error(`Could not extract ${path.basename(archivePath)}: ${lastErr ? lastErr.message : 'empty output'}`);
+    throw new Error(`Could not extract ${path.basename(archivePath)}: ${failures.join(' | ')}`);
 }
 
 /**

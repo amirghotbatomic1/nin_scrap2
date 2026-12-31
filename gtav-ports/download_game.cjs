@@ -408,6 +408,11 @@ async function run() {
         extractNested(gameSearchRoot);
         found = findGameFiles(gameSearchRoot);
     }
+    if (found && found.layout === 'discs' && (found.isos || 0) < 2 && extracted && fs.existsSync(gameSearchRoot) && fs.statSync(gameSearchRoot).isDirectory()) {
+        // only one disc image was found: extract any remaining inner archives and look again
+        extractNested(gameSearchRoot);
+        found = findGameFiles(gameSearchRoot) || found;
+    }
     if (!found) {
         throw new Error(
             `No GTA V Xbox 360 game files were found in ${path.basename(gamePrepared.downloaded)}: put the two .iso disc images ` +

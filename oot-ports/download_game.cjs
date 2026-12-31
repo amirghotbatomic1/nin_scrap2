@@ -201,12 +201,15 @@ async function downloadRarParts(firstPath, url) {
     const width = m[2].length;
     const idx = parsed.pathname.toLowerCase().lastIndexOf(`.part${m[2]}.rar`);
     if (idx < 0) return [firstPath];
-    const stem = path.basename(parsed.pathname).slice(0, path.basename(parsed.pathname).toLowerCase().lastIndexOf(`.part${m[2]}.rar`)) || m[1];
+    // Keep the on-disk names aligned with the first part actually downloaded (m[1]),
+    // so unrar/7z can find every sibling part. The URL pattern still comes from the
+    // redirected (final) link.
+    const fileStem = m[1];
     const dir = path.dirname(firstPath);
     const parts = [firstPath];
     for (let n = 2; n <= 999; n++) {
         const partTag = `part${String(n).padStart(width, '0')}.rar`;
-        const partFile = path.join(dir, `${stem}.${partTag}`);
+        const partFile = path.join(dir, `${fileStem}.${partTag}`);
         const partUrl = new URL(parsed.toString());
         partUrl.pathname = parsed.pathname.slice(0, idx) + `.${partTag}`;
         try {
