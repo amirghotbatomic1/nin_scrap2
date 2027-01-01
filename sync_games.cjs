@@ -681,8 +681,9 @@ function processAndValidateRomFile(filePath, destDir, isSwitch2 = false, isHomeb
         return finalDir;
     }
 
-    // If it's already a valid NSP, XCI or NUP, return it directly
-    if (magic.type === 'NSP' || magic.type === 'XCI' || (isSwitch2 && (/\.(nup|nsp|xci)$/i.test(filePath) || magic.type !== 'UNKNOWN'))) {
+    // If it's already a valid NSP, XCI or NUP, return it directly.
+    // Archives (RAR/7Z/ZIP) must fall through to extraction, also on Switch 2.
+    if (magic.type === 'NSP' || magic.type === 'XCI' || (isSwitch2 && /\.(nup|nsp|xci)$/i.test(filePath))) {
         console.log(`    ✅ Verified valid Nintendo Switch ROM (${magic.type}).`);
         return filePath;
     }
@@ -700,12 +701,15 @@ function processAndValidateRomFile(filePath, destDir, isSwitch2 = false, isHomeb
                 let hasRar = false;
                 try { execSync('which rar || which unrar', { stdio: 'ignore' }); hasRar = true; } catch { }
                 if (hasRar) {
-                    try {
-                        execSync(`rar x -o+ -y "${filePath}" "${extractSubDir}/"`, { stdio: 'pipe' });
+                    const tryRar = (extra) => {
+                        try { execSync(`rar x ${extra} -o+ -y "${filePath}" "${extractSubDir}/"`, { stdio: 'pipe' }); return true; } catch { }
+                        try { execSync(`unrar x ${extra} -o+ -y "${filePath}" "${extractSubDir}/"`, { stdio: 'pipe' }); return true; } catch { }
+                        return false;
+                    };
+                    if (tryRar('') || (ZIP_PASSWORD && tryRar(`-p"${ZIP_PASSWORD}"`))) {
                         extracted = true;
-                    } catch {
-                        execSync(`unrar x -o+ -y "${filePath}" "${extractSubDir}/"`, { stdio: 'pipe' });
-                        extracted = true;
+                    } else {
+                        throw new Error('rar/unrar could not extract the archive (also tried the password).');
                     }
                 } else {
                     execSync(`7z x -y -o"${extractSubDir}" "${filePath}"`, { stdio: 'pipe' });
@@ -1625,11 +1629,14 @@ async function run() {
                             }
 
                             let validRomPath = downloadedFilePath;
+                            let multiPartDirToClean = null;
                             if (multiPartTempDir && fs.existsSync(multiPartTempDir)) {
                                 const isSwitch2Game = currentPlatform === 'Nintendo Switch 2';
                                 const isHomebrewGame = currentPlatform === 'Homebrew';
                                 validRomPath = processAndValidateRomFile(downloadedFilePath, DEST_DIR, isSwitch2Game, isHomebrewGame);
-                                try { fs.rmSync(multiPartTempDir, { recursive: true, force: true }); } catch { }
+                                // Clean the multi-part folder only after packaging (see finally below),
+                                // because the parts may still be the source when no extraction happened.
+                                multiPartDirToClean = multiPartTempDir;
                             }
 
                             // Step C: Package & split into RAR parts (.part1.rar, .part2.rar)
@@ -1641,6 +1648,9 @@ async function run() {
                                 // Always remove the downloaded/extracted source, also when RAR fails, to keep disk space free.
                                 if (fs.existsSync(validRomPath)) {
                                     try { fs.rmSync(validRomPath, { recursive: true, force: true }); } catch { }
+                                }
+                                if (multiPartDirToClean && fs.existsSync(multiPartDirToClean)) {
+                                    try { fs.rmSync(multiPartDirToClean, { recursive: true, force: true }); } catch { }
                                 }
                             }
                             console.log(`    📦 Generated ${generatedParts.length} part(s).`);
